@@ -44,6 +44,22 @@ The `.bin` files are inference weights exported by the training scripts and are
 read from the directory containing the executable at startup. The `.pt` files
 are not used at runtime.
 
+## Denoised vs. raw
+
+One frame of `bl_living_room`, identical camera and jitter sequence in both
+runs, 1 spp per frame, 1280x720 display output from a 66.7% render scale
+(Quality mode), 116 frames rendered with the last one captured.
+
+- Top: Transformer-SR (learned denoise + upscale, 1.4 MB weights)
+- Middle: no denoiser (raw path-traced output, bilinear upscale)
+- Bottom: 2x zoom of the same region
+
+![Transformer-SR vs. no denoiser](compare_tfsr_vs_raw.png)
+
+High-frequency noise (grey-level RMS after removing a 2 px gaussian) drops from
+39.9 to 7.4, about 5.4x less fine-grained noise, while edges, the wallpaper
+pattern and the table silhouette stay intact.
+
 ## Requirements
 
 - Visual Studio 2022 (Community or BuildTools, with the C++ workload)
