@@ -1,0 +1,223 @@
+{1.5: 56, 1.72: 56, 1.0: 56, 2.0: 56, 3.0: 56} train; 24 val; 50 static train
+params 199332
+step 50/10000 loss 0.1112 lr 2.00e-03 19s
+step 100/10000 loss 0.0871 lr 2.00e-03 36s
+step 150/10000 loss 0.0755 lr 2.00e-03 56s
+step 200/10000 loss 0.0727 lr 2.00e-03 74s
+step 250/10000 loss 0.0703 lr 2.00e-03 92s
+step 300/10000 loss 0.0681 lr 2.00e-03 111s
+step 350/10000 loss 0.0671 lr 1.99e-03 127s
+step 400/10000 loss 0.0625 lr 1.99e-03 145s
+step 450/10000 loss 0.0601 lr 1.99e-03 163s
+step 500/10000 loss 0.0568 lr 1.99e-03 181s
+step 550/10000 loss 0.0571 lr 1.99e-03 199s
+step 600/10000 loss 0.0577 lr 1.98e-03 217s
+step 650/10000 loss 0.0569 lr 1.98e-03 236s
+step 700/10000 loss 0.0557 lr 1.98e-03 255s
+step 750/10000 loss 0.0548 lr 1.97e-03 272s
+step 800/10000 loss 0.0543 lr 1.97e-03 291s
+step 850/10000 loss 0.0528 lr 1.97e-03 308s
+step 900/10000 loss 0.0504 lr 1.96e-03 326s
+step 950/10000 loss 0.0506 lr 1.96e-03 345s
+step 1000/10000 loss 0.0478 lr 1.95e-03 362s
+step 1050/10000 loss 0.0461 lr 1.95e-03 382s
+step 1100/10000 loss 0.0450 lr 1.94e-03 401s
+step 1150/10000 loss 0.0440 lr 1.94e-03 418s
+step 1200/10000 loss 0.0443 lr 1.93e-03 436s
+step 1250/10000 loss 0.0436 lr 1.93e-03 454s
+step 1300/10000 loss 0.0419 lr 1.92e-03 472s
+step 1350/10000 loss 0.0417 lr 1.92e-03 491s
+step 1400/10000 loss 0.0428 lr 1.91e-03 508s
+step 1450/10000 loss 0.0406 lr 1.90e-03 526s
+step 1500/10000 loss 0.0403 lr 1.90e-03 544s
+step 1550/10000 loss 0.0396 lr 1.89e-03 562s
+step 1600/10000 loss 0.0392 lr 1.88e-03 580s
+step 1650/10000 loss 0.0398 lr 1.88e-03 599s
+step 1700/10000 loss 0.0402 lr 1.87e-03 617s
+step 1750/10000 loss 0.0396 lr 1.86e-03 636s
+step 1800/10000 loss 0.0388 lr 1.85e-03 654s
+step 1850/10000 loss 0.0373 lr 1.84e-03 672s
+step 1900/10000 loss 0.0380 lr 1.84e-03 690s
+step 1950/10000 loss 0.0387 lr 1.83e-03 707s
+step 2000/10000 loss 0.0378 lr 1.82e-03 725s
+step 2050/10000 loss 0.0382 lr 1.81e-03 743s
+step 2100/10000 loss 0.0369 lr 1.80e-03 762s
+step 2150/10000 loss 0.0369 lr 1.79e-03 779s
+step 2200/10000 loss 0.0369 lr 1.78e-03 797s
+step 2250/10000 loss 0.0380 lr 1.77e-03 816s
+step 2300/10000 loss 0.0377 lr 1.76e-03 834s
+step 2350/10000 loss 0.0377 lr 1.75e-03 851s
+step 2400/10000 loss 0.0369 lr 1.74e-03 869s
+step 2450/10000 loss 0.0365 lr 1.73e-03 888s
+step 2500/10000 loss 0.0374 lr 1.72e-03 905s
+eval @ 2500
+  scale 1.0: PSNR noisy 21.11 -> net 36.18 dB | TCoh(8x8 LF temporal err) 1.781e-3 | LF err 5.110e-3
+  scale 1.5: PSNR noisy 21.10 -> net 35.83 dB | TCoh(8x8 LF temporal err) 2.335e-3 | LF err 5.617e-3
+  scale 2.0: PSNR noisy 21.08 -> net 35.53 dB | TCoh(8x8 LF temporal err) 2.650e-3 | LF err 6.149e-3
+  scale 3.0: PSNR noisy 21.03 -> net 34.66 dB | TCoh(8x8 LF temporal err) 3.527e-3 | LF err 7.406e-3
+step 2550/10000 loss 0.0368 lr 1.71e-03 935s
+step 2600/10000 loss 0.0369 lr 1.70e-03 953s
+step 2650/10000 loss 0.0364 lr 1.69e-03 971s
+step 2700/10000 loss 0.0362 lr 1.68e-03 989s
+step 2750/10000 loss 0.0349 lr 1.67e-03 1007s
+step 2800/10000 loss 0.0356 lr 1.66e-03 1026s
+step 2850/10000 loss 0.0369 lr 1.64e-03 1043s
+step 2900/10000 loss 0.0349 lr 1.63e-03 1062s
+step 2950/10000 loss 0.0363 lr 1.62e-03 1082s
+step 3000/10000 loss 0.0350 lr 1.61e-03 1101s
+step 3050/10000 loss 0.0360 lr 1.60e-03 1121s
+step 3100/10000 loss 0.0352 lr 1.58e-03 1139s
+step 3150/10000 loss 0.0347 lr 1.57e-03 1156s
+step 3200/10000 loss 0.0355 lr 1.56e-03 1174s
+step 3250/10000 loss 0.0351 lr 1.55e-03 1192s
+step 3300/10000 loss 0.0351 lr 1.53e-03 1210s
+step 3350/10000 loss 0.0347 lr 1.52e-03 1227s
+step 3400/10000 loss 0.0345 lr 1.51e-03 1245s
+step 3450/10000 loss 0.0347 lr 1.49e-03 1264s
+step 3500/10000 loss 0.0339 lr 1.48e-03 1283s
+step 3550/10000 loss 0.0334 lr 1.47e-03 1301s
+step 3600/10000 loss 0.0338 lr 1.45e-03 1320s
+step 3650/10000 loss 0.0344 lr 1.44e-03 1339s
+step 3700/10000 loss 0.0334 lr 1.43e-03 1358s
+step 3750/10000 loss 0.0340 lr 1.41e-03 1376s
+step 3800/10000 loss 0.0337 lr 1.40e-03 1395s
+step 3850/10000 loss 0.0346 lr 1.39e-03 1414s
+step 3900/10000 loss 0.0340 lr 1.37e-03 1432s
+step 3950/10000 loss 0.0347 lr 1.36e-03 1450s
+step 4000/10000 loss 0.0333 lr 1.34e-03 1468s
+step 4050/10000 loss 0.0333 lr 1.33e-03 1487s
+step 4100/10000 loss 0.0341 lr 1.32e-03 1506s
+step 4150/10000 loss 0.0348 lr 1.30e-03 1524s
+step 4200/10000 loss 0.0340 lr 1.29e-03 1543s
+step 4250/10000 loss 0.0338 lr 1.27e-03 1562s
+step 4300/10000 loss 0.0321 lr 1.26e-03 1581s
+step 4350/10000 loss 0.0337 lr 1.24e-03 1601s
+step 4400/10000 loss 0.0334 lr 1.23e-03 1618s
+step 4450/10000 loss 0.0339 lr 1.21e-03 1636s
+step 4500/10000 loss 0.0329 lr 1.20e-03 1655s
+step 4550/10000 loss 0.0327 lr 1.18e-03 1674s
+step 4600/10000 loss 0.0328 lr 1.17e-03 1693s
+step 4650/10000 loss 0.0322 lr 1.15e-03 1714s
+step 4700/10000 loss 0.0338 lr 1.14e-03 1731s
+step 4750/10000 loss 0.0348 lr 1.12e-03 1750s
+step 4800/10000 loss 0.0342 lr 1.11e-03 1770s
+step 4850/10000 loss 0.0350 lr 1.10e-03 1789s
+step 4900/10000 loss 0.0343 lr 1.08e-03 1807s
+step 4950/10000 loss 0.0330 lr 1.07e-03 1826s
+step 5000/10000 loss 0.0329 lr 1.05e-03 1843s
+eval @ 5000
+  scale 1.0: PSNR noisy 21.11 -> net 37.94 dB | TCoh(8x8 LF temporal err) 1.633e-3 | LF err 4.713e-3
+  scale 1.5: PSNR noisy 21.10 -> net 37.46 dB | TCoh(8x8 LF temporal err) 2.140e-3 | LF err 5.314e-3
+  scale 2.0: PSNR noisy 21.08 -> net 37.11 dB | TCoh(8x8 LF temporal err) 2.442e-3 | LF err 5.755e-3
+  scale 3.0: PSNR noisy 21.03 -> net 36.03 dB | TCoh(8x8 LF temporal err) 3.301e-3 | LF err 7.033e-3
+step 5050/10000 loss 0.0322 lr 1.04e-03 1872s
+step 5100/10000 loss 0.0337 lr 1.02e-03 1890s
+step 5150/10000 loss 0.0343 lr 1.01e-03 1908s
+step 5200/10000 loss 0.0330 lr 9.91e-04 1927s
+step 5250/10000 loss 0.0326 lr 9.76e-04 1944s
+step 5300/10000 loss 0.0329 lr 9.61e-04 1960s
+step 5350/10000 loss 0.0318 lr 9.46e-04 1978s
+step 5400/10000 loss 0.0325 lr 9.31e-04 1998s
+step 5450/10000 loss 0.0323 lr 9.16e-04 2017s
+step 5500/10000 loss 0.0321 lr 9.02e-04 2036s
+step 5550/10000 loss 0.0314 lr 8.87e-04 2054s
+step 5600/10000 loss 0.0322 lr 8.72e-04 2072s
+step 5650/10000 loss 0.0317 lr 8.58e-04 2091s
+step 5700/10000 loss 0.0315 lr 8.43e-04 2109s
+step 5750/10000 loss 0.0318 lr 8.29e-04 2127s
+step 5800/10000 loss 0.0311 lr 8.14e-04 2146s
+step 5850/10000 loss 0.0314 lr 8.00e-04 2165s
+step 5900/10000 loss 0.0315 lr 7.85e-04 2185s
+step 5950/10000 loss 0.0313 lr 7.71e-04 2203s
+step 6000/10000 loss 0.0309 lr 7.57e-04 2220s
+step 6050/10000 loss 0.0314 lr 7.43e-04 2242s
+step 6100/10000 loss 0.0314 lr 7.28e-04 2260s
+step 6150/10000 loss 0.0314 lr 7.14e-04 2280s
+step 6200/10000 loss 0.0313 lr 7.01e-04 2301s
+step 6250/10000 loss 0.0304 lr 6.87e-04 2320s
+step 6300/10000 loss 0.0309 lr 6.73e-04 2338s
+step 6350/10000 loss 0.0302 lr 6.59e-04 2357s
+step 6400/10000 loss 0.0303 lr 6.46e-04 2376s
+step 6450/10000 loss 0.0308 lr 6.32e-04 2395s
+step 6500/10000 loss 0.0317 lr 6.19e-04 2412s
+step 6550/10000 loss 0.0316 lr 6.06e-04 2430s
+step 6600/10000 loss 0.0319 lr 5.93e-04 2449s
+step 6650/10000 loss 0.0317 lr 5.80e-04 2465s
+step 6700/10000 loss 0.0315 lr 5.67e-04 2482s
+step 6750/10000 loss 0.0308 lr 5.54e-04 2502s
+step 6800/10000 loss 0.0304 lr 5.41e-04 2521s
+step 6850/10000 loss 0.0306 lr 5.29e-04 2539s
+step 6900/10000 loss 0.0304 lr 5.16e-04 2558s
+step 6950/10000 loss 0.0310 lr 5.04e-04 2577s
+step 7000/10000 loss 0.0307 lr 4.92e-04 2595s
+step 7050/10000 loss 0.0308 lr 4.80e-04 2613s
+step 7100/10000 loss 0.0311 lr 4.68e-04 2633s
+step 7150/10000 loss 0.0304 lr 4.56e-04 2651s
+step 7200/10000 loss 0.0305 lr 4.45e-04 2670s
+step 7250/10000 loss 0.0301 lr 4.33e-04 2689s
+step 7300/10000 loss 0.0307 lr 4.22e-04 2708s
+step 7350/10000 loss 0.0314 lr 4.11e-04 2726s
+step 7400/10000 loss 0.0302 lr 4.00e-04 2747s
+step 7450/10000 loss 0.0296 lr 3.89e-04 2766s
+step 7500/10000 loss 0.0297 lr 3.78e-04 2786s
+eval @ 7500
+  scale 1.0: PSNR noisy 21.11 -> net 38.19 dB | TCoh(8x8 LF temporal err) 1.553e-3 | LF err 4.704e-3
+  scale 1.5: PSNR noisy 21.10 -> net 37.87 dB | TCoh(8x8 LF temporal err) 1.964e-3 | LF err 5.166e-3
+  scale 2.0: PSNR noisy 21.08 -> net 37.56 dB | TCoh(8x8 LF temporal err) 2.227e-3 | LF err 5.563e-3
+  scale 3.0: PSNR noisy 21.03 -> net 36.57 dB | TCoh(8x8 LF temporal err) 2.958e-3 | LF err 6.560e-3
+step 7550/10000 loss 0.0297 lr 3.68e-04 2816s
+step 7600/10000 loss 0.0293 lr 3.58e-04 2836s
+step 7650/10000 loss 0.0295 lr 3.48e-04 2855s
+step 7700/10000 loss 0.0295 lr 3.38e-04 2875s
+step 7750/10000 loss 0.0310 lr 3.28e-04 2894s
+step 7800/10000 loss 0.0298 lr 3.18e-04 2914s
+step 7850/10000 loss 0.0294 lr 3.09e-04 2934s
+step 7900/10000 loss 0.0292 lr 3.00e-04 2954s
+step 7950/10000 loss 0.0296 lr 2.90e-04 2974s
+step 8000/10000 loss 0.0298 lr 2.82e-04 2993s
+step 8050/10000 loss 0.0290 lr 2.73e-04 3012s
+step 8100/10000 loss 0.0294 lr 2.64e-04 3031s
+step 8150/10000 loss 0.0291 lr 2.56e-04 3050s
+step 8200/10000 loss 0.0296 lr 2.48e-04 3069s
+step 8250/10000 loss 0.0300 lr 2.40e-04 3089s
+step 8300/10000 loss 0.0298 lr 2.32e-04 3107s
+step 8350/10000 loss 0.0295 lr 2.25e-04 3123s
+step 8400/10000 loss 0.0296 lr 2.18e-04 3142s
+step 8450/10000 loss 0.0295 lr 2.11e-04 3161s
+step 8500/10000 loss 0.0291 lr 2.04e-04 3180s
+step 8550/10000 loss 0.0291 lr 1.97e-04 3199s
+step 8600/10000 loss 0.0293 lr 1.91e-04 3217s
+step 8650/10000 loss 0.0292 lr 1.84e-04 3236s
+step 8700/10000 loss 0.0292 lr 1.78e-04 3256s
+step 8750/10000 loss 0.0293 lr 1.72e-04 3274s
+step 8800/10000 loss 0.0290 lr 1.67e-04 3292s
+step 8850/10000 loss 0.0292 lr 1.61e-04 3309s
+step 8900/10000 loss 0.0297 lr 1.56e-04 3327s
+step 8950/10000 loss 0.0301 lr 1.51e-04 3346s
+step 9000/10000 loss 0.0297 lr 1.47e-04 3366s
+step 9050/10000 loss 0.0290 lr 1.42e-04 3386s
+step 9100/10000 loss 0.0279 lr 1.38e-04 3406s
+step 9150/10000 loss 0.0292 lr 1.34e-04 3426s
+step 9200/10000 loss 0.0288 lr 1.30e-04 3445s
+step 9250/10000 loss 0.0292 lr 1.26e-04 3464s
+step 9300/10000 loss 0.0291 lr 1.23e-04 3482s
+step 9350/10000 loss 0.0289 lr 1.20e-04 3501s
+step 9400/10000 loss 0.0287 lr 1.17e-04 3519s
+step 9450/10000 loss 0.0284 lr 1.14e-04 3538s
+step 9500/10000 loss 0.0278 lr 1.12e-04 3556s
+step 9550/10000 loss 0.0280 lr 1.10e-04 3575s
+step 9600/10000 loss 0.0286 lr 1.08e-04 3592s
+step 9650/10000 loss 0.0293 lr 1.06e-04 3610s
+step 9700/10000 loss 0.0288 lr 1.04e-04 3629s
+step 9750/10000 loss 0.0289 lr 1.03e-04 3648s
+step 9800/10000 loss 0.0298 lr 1.02e-04 3668s
+step 9850/10000 loss 0.0301 lr 1.01e-04 3687s
+step 9900/10000 loss 0.0295 lr 1.00e-04 3707s
+step 9950/10000 loss 0.0290 lr 1.00e-04 3725s
+step 10000/10000 loss 0.0293 lr 1.00e-04 3743s
+eval @ 10000
+  scale 1.0: PSNR noisy 21.11 -> net 38.32 dB | TCoh(8x8 LF temporal err) 1.572e-3 | LF err 4.127e-3
+  scale 1.5: PSNR noisy 21.10 -> net 38.02 dB | TCoh(8x8 LF temporal err) 2.012e-3 | LF err 4.663e-3
+  scale 2.0: PSNR noisy 21.08 -> net 37.66 dB | TCoh(8x8 LF temporal err) 2.294e-3 | LF err 5.144e-3
+  scale 3.0: PSNR noisy 21.03 -> net 36.61 dB | TCoh(8x8 LF temporal err) 3.097e-3 | LF err 6.175e-3
+done

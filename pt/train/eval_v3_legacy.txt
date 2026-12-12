@@ -1,0 +1,10 @@
+{1.5: 56, 1.72: 56, 1.0: 56, 2.0: 56, 3.0: 56} train; 200 fast train; 24 val; 32 fast val; 50 static train
+params 211132
+  fast scale 1.0: PSNR noisy 21.39 -> net 42.22 dB | TCoh(8x8 LF temporal err) 1.706e-3 | LF err 2.416e-3 | ghost err 10.98e-3 | grad err 11.48e-3
+  fast scale 1.5: PSNR noisy 21.37 -> net 41.84 dB | TCoh(8x8 LF temporal err) 1.964e-3 | LF err 2.628e-3 | ghost err 11.37e-3 | grad err 10.77e-3
+  fast scale 2.0: PSNR noisy 21.36 -> net 41.49 dB | TCoh(8x8 LF temporal err) 2.142e-3 | LF err 2.801e-3 | ghost err 11.83e-3 | grad err 10.51e-3
+  fast scale 3.0: PSNR noisy 21.33 -> net 40.55 dB | TCoh(8x8 LF temporal err) 2.624e-3 | LF err 3.226e-3 | ghost err 12.76e-3 | grad err 10.60e-3
+  val  scale 1.0: PSNR noisy 21.11 -> net 42.61 dB | TCoh(8x8 LF temporal err) 0.866e-3 | LF err 2.381e-3 | ghost err 11.69e-3 | grad err 10.54e-3
+  val  scale 1.5: PSNR noisy 21.10 -> net 42.15 dB | TCoh(8x8 LF temporal err) 0.934e-3 | LF err 2.510e-3 | ghost err 12.08e-3 | grad err 10.24e-3
+  val  scale 2.0: PSNR noisy 21.08 -> net 41.75 dB | TCoh(8x8 LF temporal err) 1.005e-3 | LF err 2.702e-3 | ghost err 12.68e-3 | grad err 10.17e-3
+  val  scale 3.0: PSNR noisy 21.03 -> net 40.67 dB | TCoh(8x8 LF temporal err) 1.221e-3 | LF err 3.092e-3 | ghost err 12.78e-3 | grad err 10.39e-3

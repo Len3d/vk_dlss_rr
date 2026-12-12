@@ -1,0 +1,21 @@
+# NVIDIA DLSS SDK is not redistributed with this repo; see README "DLSS SDK"
+dlss/
+
+# Build output (bin/*.bin weights stay tracked so the app can run directly)
+pt/bin/*.spv
+pt/bin/*.obj
+pt/bin/*.exe
+pt/bin/*.dll
+pt/bin_old/
+pt/bin_dev/
+
+# Runtime logs and ad-hoc screenshots
+pt/bin/*.log
+pt/bin/*.png
+
+# Rendered output
+*.bmp
+
+# Python
+__pycache__/
+*.pyc

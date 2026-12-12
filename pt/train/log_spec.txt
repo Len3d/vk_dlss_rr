@@ -1,0 +1,91 @@
+{1.5: 56, 1.72: 56, 1.0: 56, 2.0: 56, 3.0: 56} train; 200 fast train; 1000 spec train; 24 val; 32 fast val; 60 spec val; 50 static train
+params 360520
+step 50/3000 loss 0.0581 lr 3.00e-04 146s
+step 100/3000 loss 0.0589 lr 2.99e-04 298s
+step 150/3000 loss 0.0576 lr 2.99e-04 440s
+step 200/3000 loss 0.0575 lr 2.98e-04 585s
+step 250/3000 loss 0.0547 lr 2.97e-04 718s
+step 300/3000 loss 0.0557 lr 2.95e-04 857s
+step 350/3000 loss 0.0548 lr 2.93e-04 1015s
+step 400/3000 loss 0.0580 lr 2.91e-04 1141s
+step 450/3000 loss 0.0599 lr 2.89e-04 1278s
+step 500/3000 loss 0.0582 lr 2.87e-04 1419s
+step 550/3000 loss 0.0582 lr 2.84e-04 1552s
+step 600/3000 loss 0.0594 lr 2.81e-04 1688s
+step 650/3000 loss 0.0588 lr 2.78e-04 1829s
+step 700/3000 loss 0.0592 lr 2.74e-04 1988s
+step 750/3000 loss 0.0591 lr 2.71e-04 2104s
+step 800/3000 loss 0.0598 lr 2.67e-04 2258s
+step 850/3000 loss 0.0617 lr 2.63e-04 2369s
+step 900/3000 loss 0.0597 lr 2.59e-04 2491s
+step 950/3000 loss 0.0583 lr 2.55e-04 2598s
+step 1000/3000 loss 0.0573 lr 2.50e-04 2700s
+step 1050/3000 loss 0.0588 lr 2.45e-04 2812s
+step 1100/3000 loss 0.0576 lr 2.41e-04 2920s
+step 1150/3000 loss 0.0578 lr 2.36e-04 3044s
+step 1200/3000 loss 0.0575 lr 2.31e-04 3158s
+step 1250/3000 loss 0.0508 lr 2.26e-04 3271s
+step 1300/3000 loss 0.0568 lr 2.21e-04 3376s
+step 1350/3000 loss 0.0576 lr 2.16e-04 3475s
+step 1400/3000 loss 0.0568 lr 2.11e-04 3590s
+step 1450/3000 loss 0.0535 lr 2.05e-04 3698s
+step 1500/3000 loss 0.0552 lr 2.00e-04 3805s
+eval @ 1500
+  fast scale 1.0: PSNR noisy 21.39 -> net 43.75 dB | TCoh(8x8 LF temporal err) 1.520e-3 | LF err 1.966e-3 | ghost err 7.99e-3 | grad err 9.84e-3 | edge contrast 82.8% | metal PSNR 33.68
+  fast scale 1.5: PSNR noisy 21.37 -> net 43.11 dB | TCoh(8x8 LF temporal err) 1.772e-3 | LF err 2.242e-3 | ghost err 8.83e-3 | grad err 9.83e-3 | edge contrast 78.7% | metal PSNR 32.43
+  fast scale 2.0: PSNR noisy 21.36 -> net 42.44 dB | TCoh(8x8 LF temporal err) 2.098e-3 | LF err 2.500e-3 | ghost err 9.66e-3 | grad err 9.87e-3 | edge contrast 74.1% | metal PSNR 31.09
+  fast scale 3.0: PSNR noisy 21.33 -> net 41.29 dB | TCoh(8x8 LF temporal err) 2.744e-3 | LF err 3.055e-3 | ghost err 11.09e-3 | grad err 10.02e-3 | edge contrast 63.3% | metal PSNR 29.41
+  spec scale 1.0: PSNR noisy 20.96 -> net 39.80 dB | TCoh(8x8 LF temporal err) 1.220e-3 | LF err 2.805e-3 | ghost err 11.50e-3 | grad err 11.65e-3 | edge contrast 84.0% | metal PSNR 35.02 | static flicker net 0.00095 (ref 0.00397)
+  spec scale 1.5: PSNR noisy 20.90 -> net 38.46 dB | TCoh(8x8 LF temporal err) 1.409e-3 | LF err 3.411e-3 | ghost err 13.08e-3 | grad err 12.01e-3 | edge contrast 80.0% | metal PSNR 33.36 | static flicker net 0.00100 (ref 0.00397)
+  spec scale 1.72: PSNR noisy 20.88 -> net 38.01 dB | TCoh(8x8 LF temporal err) 1.496e-3 | LF err 3.647e-3 | ghost err 13.53e-3 | grad err 12.19e-3 | edge contrast 78.0% | metal PSNR 32.83 | static flicker net 0.00103 (ref 0.00397)
+  spec scale 2.0: PSNR noisy 20.85 -> net 37.34 dB | TCoh(8x8 LF temporal err) 1.632e-3 | LF err 3.978e-3 | ghost err 14.56e-3 | grad err 12.44e-3 | edge contrast 74.3% | metal PSNR 32.06 | static flicker net 0.00109 (ref 0.00397)
+  spec scale 3.0: PSNR noisy 20.74 -> net 35.39 dB | TCoh(8x8 LF temporal err) 2.101e-3 | LF err 5.284e-3 | ghost err 16.63e-3 | grad err 13.42e-3 | edge contrast 62.2% | metal PSNR 30.08 | static flicker net 0.00134 (ref 0.00397)
+  val  scale 1.0: PSNR noisy 21.11 -> net 44.42 dB | TCoh(8x8 LF temporal err) 0.819e-3 | LF err 1.647e-3 | ghost err 8.15e-3 | grad err 9.55e-3 | edge contrast 83.1% | metal PSNR 36.56
+  val  scale 1.5: PSNR noisy 21.10 -> net 43.68 dB | TCoh(8x8 LF temporal err) 0.899e-3 | LF err 1.951e-3 | ghost err 9.04e-3 | grad err 9.61e-3 | edge contrast 81.2% | metal PSNR 35.40
+  val  scale 2.0: PSNR noisy 21.08 -> net 42.98 dB | TCoh(8x8 LF temporal err) 1.006e-3 | LF err 2.248e-3 | ghost err 10.21e-3 | grad err 9.70e-3 | edge contrast 78.2% | metal PSNR 33.99
+  val  scale 3.0: PSNR noisy 21.03 -> net 41.52 dB | TCoh(8x8 LF temporal err) 1.240e-3 | LF err 2.870e-3 | ghost err 11.31e-3 | grad err 9.97e-3 | edge contrast 68.6% | metal PSNR 31.94
+step 1550/3000 loss 0.0535 lr 1.95e-04 4167s
+step 1600/3000 loss 0.0523 lr 1.90e-04 4283s
+step 1650/3000 loss 0.0521 lr 1.84e-04 4389s
+step 1700/3000 loss 0.0507 lr 1.79e-04 4528s
+step 1750/3000 loss 0.0563 lr 1.74e-04 4655s
+step 1800/3000 loss 0.0571 lr 1.69e-04 4811s
+step 1850/3000 loss 0.0573 lr 1.64e-04 4964s
+step 1900/3000 loss 0.0555 lr 1.59e-04 5099s
+step 1950/3000 loss 0.0560 lr 1.55e-04 5258s
+step 2000/3000 loss 0.0523 lr 1.50e-04 5404s
+step 2050/3000 loss 0.0544 lr 1.46e-04 5568s
+step 2100/3000 loss 0.0524 lr 1.41e-04 5719s
+step 2150/3000 loss 0.0544 lr 1.37e-04 5855s
+step 2200/3000 loss 0.0574 lr 1.33e-04 5996s
+step 2250/3000 loss 0.0555 lr 1.29e-04 6157s
+step 2300/3000 loss 0.0573 lr 1.26e-04 6287s
+step 2350/3000 loss 0.0581 lr 1.22e-04 6422s
+step 2400/3000 loss 0.0554 lr 1.19e-04 6572s
+step 2450/3000 loss 0.0551 lr 1.16e-04 6715s
+step 2500/3000 loss 0.0528 lr 1.13e-04 6871s
+step 2550/3000 loss 0.0553 lr 1.11e-04 7008s
+step 2600/3000 loss 0.0539 lr 1.09e-04 7167s
+step 2650/3000 loss 0.0530 lr 1.07e-04 7295s
+step 2700/3000 loss 0.0531 lr 1.05e-04 7413s
+step 2750/3000 loss 0.0538 lr 1.03e-04 7524s
+step 2800/3000 loss 0.0540 lr 1.02e-04 7633s
+step 2850/3000 loss 0.0568 lr 1.01e-04 7735s
+step 2900/3000 loss 0.0556 lr 1.01e-04 7854s
+step 2950/3000 loss 0.0557 lr 1.00e-04 7997s
+step 3000/3000 loss 0.0526 lr 1.00e-04 8111s
+eval @ 3000
+  fast scale 1.0: PSNR noisy 21.39 -> net 43.90 dB | TCoh(8x8 LF temporal err) 1.485e-3 | LF err 1.862e-3 | ghost err 7.79e-3 | grad err 9.84e-3 | edge contrast 84.1% | metal PSNR 33.77
+  fast scale 1.5: PSNR noisy 21.37 -> net 43.35 dB | TCoh(8x8 LF temporal err) 1.719e-3 | LF err 2.012e-3 | ghost err 8.53e-3 | grad err 9.80e-3 | edge contrast 79.8% | metal PSNR 32.54
+  fast scale 2.0: PSNR noisy 21.36 -> net 42.69 dB | TCoh(8x8 LF temporal err) 2.026e-3 | LF err 2.250e-3 | ghost err 9.34e-3 | grad err 9.83e-3 | edge contrast 75.1% | metal PSNR 31.34
+  fast scale 3.0: PSNR noisy 21.33 -> net 41.53 dB | TCoh(8x8 LF temporal err) 2.648e-3 | LF err 2.774e-3 | ghost err 10.74e-3 | grad err 10.00e-3 | edge contrast 64.0% | metal PSNR 29.64
+  spec scale 1.0: PSNR noisy 20.96 -> net 39.93 dB | TCoh(8x8 LF temporal err) 1.239e-3 | LF err 2.713e-3 | ghost err 11.37e-3 | grad err 11.61e-3 | edge contrast 85.6% | metal PSNR 35.19 | static flicker net 0.00103 (ref 0.00397)
+  spec scale 1.5: PSNR noisy 20.90 -> net 38.58 dB | TCoh(8x8 LF temporal err) 1.420e-3 | LF err 3.285e-3 | ghost err 12.93e-3 | grad err 11.95e-3 | edge contrast 81.3% | metal PSNR 33.52 | static flicker net 0.00106 (ref 0.00397)
+  spec scale 1.72: PSNR noisy 20.88 -> net 38.13 dB | TCoh(8x8 LF temporal err) 1.502e-3 | LF err 3.518e-3 | ghost err 13.38e-3 | grad err 12.14e-3 | edge contrast 79.3% | metal PSNR 32.98 | static flicker net 0.00107 (ref 0.00397)
+  spec scale 2.0: PSNR noisy 20.85 -> net 37.47 dB | TCoh(8x8 LF temporal err) 1.636e-3 | LF err 3.829e-3 | ghost err 14.37e-3 | grad err 12.37e-3 | edge contrast 75.7% | metal PSNR 32.21 | static flicker net 0.00112 (ref 0.00397)
+  spec scale 3.0: PSNR noisy 20.74 -> net 35.53 dB | TCoh(8x8 LF temporal err) 2.091e-3 | LF err 5.094e-3 | ghost err 16.36e-3 | grad err 13.35e-3 | edge contrast 63.4% | metal PSNR 30.21 | static flicker net 0.00135 (ref 0.00397)
+  val  scale 1.0: PSNR noisy 21.11 -> net 44.47 dB | TCoh(8x8 LF temporal err) 0.830e-3 | LF err 1.729e-3 | ghost err 8.05e-3 | grad err 9.53e-3 | edge contrast 84.3% | metal PSNR 36.86
+  val  scale 1.5: PSNR noisy 21.10 -> net 43.80 dB | TCoh(8x8 LF temporal err) 0.910e-3 | LF err 1.909e-3 | ghost err 8.88e-3 | grad err 9.59e-3 | edge contrast 82.1% | metal PSNR 35.69
+  val  scale 2.0: PSNR noisy 21.08 -> net 43.12 dB | TCoh(8x8 LF temporal err) 1.015e-3 | LF err 2.163e-3 | ghost err 9.97e-3 | grad err 9.67e-3 | edge contrast 78.8% | metal PSNR 34.23
+  val  scale 3.0: PSNR noisy 21.03 -> net 41.65 dB | TCoh(8x8 LF temporal err) 1.257e-3 | LF err 2.761e-3 | ghost err 11.14e-3 | grad err 9.95e-3 | edge contrast 68.9% | metal PSNR 32.06
+done

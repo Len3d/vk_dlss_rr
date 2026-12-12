@@ -1,0 +1,200 @@
+{1.5: 56, 1.72: 56, 1.0: 56, 2.0: 56, 3.0: 56} train; 200 fast train; 24 val; 32 fast val; 50 static train
+params 360520
+transformer-SR warm-started from v3 checkpoint ckpt_tf.pt
+step 50/8000 loss 0.0547 lr 1.00e-03 120s
+step 100/8000 loss 0.0585 lr 1.00e-03 242s
+step 150/8000 loss 0.0543 lr 9.99e-04 364s
+step 200/8000 loss 0.0528 lr 9.99e-04 482s
+step 250/8000 loss 0.0506 lr 9.98e-04 606s
+step 300/8000 loss 0.0521 lr 9.97e-04 722s
+step 350/8000 loss 0.0504 lr 9.96e-04 833s
+step 400/8000 loss 0.0472 lr 9.94e-04 943s
+step 450/8000 loss 0.0478 lr 9.93e-04 1053s
+step 500/8000 loss 0.0473 lr 9.91e-04 1172s
+step 550/8000 loss 0.0459 lr 9.90e-04 1285s
+step 600/8000 loss 0.0450 lr 9.88e-04 1403s
+step 650/8000 loss 0.0481 lr 9.85e-04 1523s
+step 700/8000 loss 0.0468 lr 9.83e-04 1641s
+step 750/8000 loss 0.0473 lr 9.81e-04 1750s
+step 800/8000 loss 0.0500 lr 9.78e-04 1861s
+step 850/8000 loss 0.0454 lr 9.75e-04 1973s
+step 900/8000 loss 0.0450 lr 9.72e-04 2092s
+step 950/8000 loss 0.0428 lr 9.69e-04 2200s
+step 1000/8000 loss 0.0416 lr 9.66e-04 2303s
+step 1050/8000 loss 0.0417 lr 9.62e-04 2414s
+step 1100/8000 loss 0.0443 lr 9.59e-04 2530s
+step 1150/8000 loss 0.0441 lr 9.55e-04 2640s
+step 1200/8000 loss 0.0412 lr 9.51e-04 2755s
+step 1250/8000 loss 0.0423 lr 9.47e-04 2868s
+step 1300/8000 loss 0.0409 lr 9.43e-04 2972s
+step 1350/8000 loss 0.0397 lr 9.38e-04 3083s
+step 1400/8000 loss 0.0407 lr 9.34e-04 3189s
+step 1450/8000 loss 0.0396 lr 9.29e-04 3293s
+step 1500/8000 loss 0.0390 lr 9.24e-04 3402s
+step 1550/8000 loss 0.0394 lr 9.19e-04 3506s
+step 1600/8000 loss 0.0406 lr 9.14e-04 3612s
+step 1650/8000 loss 0.0416 lr 9.09e-04 3724s
+step 1700/8000 loss 0.0431 lr 9.04e-04 3825s
+step 1750/8000 loss 0.0421 lr 8.98e-04 3939s
+step 1800/8000 loss 0.0399 lr 8.92e-04 4043s
+step 1850/8000 loss 0.0391 lr 8.86e-04 4151s
+step 1900/8000 loss 0.0407 lr 8.81e-04 4253s
+step 1950/8000 loss 0.0411 lr 8.75e-04 4356s
+step 2000/8000 loss 0.0391 lr 8.68e-04 4461s
+eval @ 2000
+  fast scale 1.0: PSNR noisy 21.39 -> net 42.41 dB | TCoh(8x8 LF temporal err) 1.780e-3 | LF err 3.180e-3 | ghost err 9.61e-3 | grad err 10.27e-3 | edge contrast 81.1%
+  fast scale 1.5: PSNR noisy 21.37 -> net 41.65 dB | TCoh(8x8 LF temporal err) 2.074e-3 | LF err 3.755e-3 | ghost err 10.58e-3 | grad err 10.23e-3 | edge contrast 76.9%
+  fast scale 2.0: PSNR noisy 21.36 -> net 40.82 dB | TCoh(8x8 LF temporal err) 2.461e-3 | LF err 4.290e-3 | ghost err 11.84e-3 | grad err 10.25e-3 | edge contrast 71.6%
+  fast scale 3.0: PSNR noisy 21.33 -> net 39.70 dB | TCoh(8x8 LF temporal err) 3.211e-3 | LF err 4.845e-3 | ghost err 13.51e-3 | grad err 10.42e-3 | edge contrast 60.9%
+  val  scale 1.0: PSNR noisy 21.11 -> net 42.65 dB | TCoh(8x8 LF temporal err) 0.923e-3 | LF err 3.448e-3 | ghost err 9.87e-3 | grad err 9.94e-3 | edge contrast 83.4%
+  val  scale 1.5: PSNR noisy 21.10 -> net 41.79 dB | TCoh(8x8 LF temporal err) 1.031e-3 | LF err 3.937e-3 | ghost err 11.06e-3 | grad err 10.00e-3 | edge contrast 81.7%
+  val  scale 2.0: PSNR noisy 21.08 -> net 41.04 dB | TCoh(8x8 LF temporal err) 1.164e-3 | LF err 4.272e-3 | ghost err 12.50e-3 | grad err 10.10e-3 | edge contrast 78.4%
+  val  scale 3.0: PSNR noisy 21.03 -> net 39.66 dB | TCoh(8x8 LF temporal err) 1.470e-3 | LF err 4.871e-3 | ghost err 13.81e-3 | grad err 10.41e-3 | edge contrast 67.5%
+step 2050/8000 loss 0.0396 lr 8.62e-04 4679s
+step 2100/8000 loss 0.0393 lr 8.56e-04 4873s
+step 2150/8000 loss 0.0374 lr 8.49e-04 5410s
+step 2200/8000 loss 0.0388 lr 8.42e-04 5782s
+step 2250/8000 loss 0.0382 lr 8.36e-04 5888s
+step 2300/8000 loss 0.0381 lr 8.29e-04 6010s
+step 2350/8000 loss 0.0370 lr 8.22e-04 6144s
+step 2400/8000 loss 0.0373 lr 8.15e-04 6279s
+step 2450/8000 loss 0.0369 lr 8.07e-04 6431s
+step 2500/8000 loss 0.0379 lr 8.00e-04 6566s
+step 2550/8000 loss 0.0362 lr 7.93e-04 6710s
+step 2600/8000 loss 0.0351 lr 7.85e-04 6854s
+step 2650/8000 loss 0.0378 lr 7.78e-04 6975s
+step 2700/8000 loss 0.0385 lr 7.70e-04 7102s
+step 2750/8000 loss 0.0385 lr 7.62e-04 7204s
+step 2800/8000 loss 0.0372 lr 7.54e-04 7321s
+step 2850/8000 loss 0.0385 lr 7.47e-04 7434s
+step 2900/8000 loss 0.0375 lr 7.39e-04 7559s
+step 2950/8000 loss 0.0386 lr 7.30e-04 7667s
+step 3000/8000 loss 0.0370 lr 7.22e-04 7791s
+step 3050/8000 loss 0.0376 lr 7.14e-04 7910s
+step 3100/8000 loss 0.0362 lr 7.06e-04 8027s
+step 3150/8000 loss 0.0358 lr 6.98e-04 8165s
+step 3200/8000 loss 0.0371 lr 6.89e-04 8304s
+step 3250/8000 loss 0.0374 lr 6.81e-04 8466s
+step 3300/8000 loss 0.0369 lr 6.72e-04 8606s
+step 3350/8000 loss 0.0364 lr 6.64e-04 8735s
+step 3400/8000 loss 0.0365 lr 6.55e-04 8872s
+step 3450/8000 loss 0.0374 lr 6.47e-04 9010s
+step 3500/8000 loss 0.0361 lr 6.38e-04 9152s
+step 3550/8000 loss 0.0352 lr 6.29e-04 9307s
+step 3600/8000 loss 0.0371 lr 6.21e-04 9434s
+step 3650/8000 loss 0.0382 lr 6.12e-04 9552s
+step 3700/8000 loss 0.0370 lr 6.03e-04 9656s
+step 3750/8000 loss 0.0362 lr 5.94e-04 9769s
+step 3800/8000 loss 0.0353 lr 5.85e-04 9880s
+step 3850/8000 loss 0.0356 lr 5.77e-04 10003s
+step 3900/8000 loss 0.0352 lr 5.68e-04 10134s
+step 3950/8000 loss 0.0358 lr 5.59e-04 10272s
+step 4000/8000 loss 0.0347 lr 5.50e-04 10408s
+eval @ 4000
+  fast scale 1.0: PSNR noisy 21.39 -> net 43.07 dB | TCoh(8x8 LF temporal err) 1.663e-3 | LF err 2.557e-3 | ghost err 8.86e-3 | grad err 10.16e-3 | edge contrast 85.3%
+  fast scale 1.5: PSNR noisy 21.37 -> net 42.35 dB | TCoh(8x8 LF temporal err) 1.942e-3 | LF err 3.073e-3 | ghost err 9.76e-3 | grad err 10.10e-3 | edge contrast 80.7%
+  fast scale 2.0: PSNR noisy 21.36 -> net 41.67 dB | TCoh(8x8 LF temporal err) 2.304e-3 | LF err 3.431e-3 | ghost err 10.63e-3 | grad err 10.12e-3 | edge contrast 75.5%
+  fast scale 3.0: PSNR noisy 21.33 -> net 40.59 dB | TCoh(8x8 LF temporal err) 3.056e-3 | LF err 3.876e-3 | ghost err 12.06e-3 | grad err 10.27e-3 | edge contrast 63.6%
+  val  scale 1.0: PSNR noisy 21.11 -> net 43.96 dB | TCoh(8x8 LF temporal err) 0.916e-3 | LF err 1.970e-3 | ghost err 8.94e-3 | grad err 9.79e-3 | edge contrast 85.5%
+  val  scale 1.5: PSNR noisy 21.10 -> net 43.15 dB | TCoh(8x8 LF temporal err) 1.024e-3 | LF err 2.365e-3 | ghost err 9.99e-3 | grad err 9.83e-3 | edge contrast 83.5%
+  val  scale 2.0: PSNR noisy 21.08 -> net 42.37 dB | TCoh(8x8 LF temporal err) 1.164e-3 | LF err 2.820e-3 | ghost err 11.27e-3 | grad err 9.90e-3 | edge contrast 80.2%
+  val  scale 3.0: PSNR noisy 21.03 -> net 40.95 dB | TCoh(8x8 LF temporal err) 1.491e-3 | LF err 3.400e-3 | ghost err 12.40e-3 | grad err 10.18e-3 | edge contrast 69.8%
+step 4050/8000 loss 0.0351 lr 5.41e-04 10608s
+step 4100/8000 loss 0.0350 lr 5.33e-04 10717s
+step 4150/8000 loss 0.0345 lr 5.24e-04 10831s
+step 4200/8000 loss 0.0352 lr 5.15e-04 10996s
+step 4250/8000 loss 0.0336 lr 5.06e-04 11147s
+step 4300/8000 loss 0.0344 lr 4.97e-04 11260s
+step 4350/8000 loss 0.0366 lr 4.89e-04 11375s
+step 4400/8000 loss 0.0357 lr 4.80e-04 11486s
+step 4450/8000 loss 0.0355 lr 4.71e-04 11595s
+step 4500/8000 loss 0.0347 lr 4.62e-04 11704s
+step 4550/8000 loss 0.0344 lr 4.54e-04 11812s
+step 4600/8000 loss 0.0362 lr 4.45e-04 11934s
+step 4650/8000 loss 0.0341 lr 4.37e-04 12033s
+step 4700/8000 loss 0.0351 lr 4.28e-04 12136s
+step 4750/8000 loss 0.0333 lr 4.20e-04 12238s
+step 4800/8000 loss 0.0336 lr 4.11e-04 12343s
+step 4850/8000 loss 0.0339 lr 4.03e-04 12439s
+step 4900/8000 loss 0.0340 lr 3.94e-04 12546s
+step 4950/8000 loss 0.0334 lr 3.86e-04 12650s
+step 5000/8000 loss 0.0341 lr 3.78e-04 12742s
+step 5050/8000 loss 0.0350 lr 3.70e-04 12850s
+step 5100/8000 loss 0.0339 lr 3.62e-04 12955s
+step 5150/8000 loss 0.0335 lr 3.54e-04 13074s
+step 5200/8000 loss 0.0348 lr 3.46e-04 13180s
+step 5250/8000 loss 0.0349 lr 3.38e-04 13278s
+step 5300/8000 loss 0.0339 lr 3.30e-04 13387s
+step 5350/8000 loss 0.0337 lr 3.23e-04 13501s
+step 5400/8000 loss 0.0352 lr 3.15e-04 13611s
+step 5450/8000 loss 0.0344 lr 3.08e-04 13720s
+step 5500/8000 loss 0.0329 lr 3.00e-04 13875s
+step 5550/8000 loss 0.0332 lr 2.93e-04 13997s
+step 5600/8000 loss 0.0337 lr 2.86e-04 14152s
+step 5650/8000 loss 0.0323 lr 2.79e-04 14317s
+step 5700/8000 loss 0.0319 lr 2.72e-04 14428s
+step 5750/8000 loss 0.0313 lr 2.65e-04 14535s
+step 5800/8000 loss 0.0334 lr 2.58e-04 14655s
+step 5850/8000 loss 0.0321 lr 2.51e-04 14791s
+step 5900/8000 loss 0.0330 lr 2.45e-04 14910s
+step 5950/8000 loss 0.0331 lr 2.38e-04 15066s
+step 6000/8000 loss 0.0322 lr 2.32e-04 15210s
+eval @ 6000
+  fast scale 1.0: PSNR noisy 21.39 -> net 43.89 dB | TCoh(8x8 LF temporal err) 1.503e-3 | LF err 1.794e-3 | ghost err 7.95e-3 | grad err 9.85e-3 | edge contrast 83.6%
+  fast scale 1.5: PSNR noisy 21.37 -> net 43.36 dB | TCoh(8x8 LF temporal err) 1.745e-3 | LF err 1.926e-3 | ghost err 8.64e-3 | grad err 9.82e-3 | edge contrast 79.3%
+  fast scale 2.0: PSNR noisy 21.36 -> net 42.62 dB | TCoh(8x8 LF temporal err) 2.065e-3 | LF err 2.237e-3 | ghost err 9.56e-3 | grad err 9.86e-3 | edge contrast 74.5%
+  fast scale 3.0: PSNR noisy 21.33 -> net 41.42 dB | TCoh(8x8 LF temporal err) 2.704e-3 | LF err 2.835e-3 | ghost err 11.04e-3 | grad err 10.04e-3 | edge contrast 63.7%
+  val  scale 1.0: PSNR noisy 21.11 -> net 44.41 dB | TCoh(8x8 LF temporal err) 0.844e-3 | LF err 1.629e-3 | ghost err 8.33e-3 | grad err 9.61e-3 | edge contrast 85.1%
+  val  scale 1.5: PSNR noisy 21.10 -> net 43.70 dB | TCoh(8x8 LF temporal err) 0.929e-3 | LF err 1.905e-3 | ghost err 9.19e-3 | grad err 9.66e-3 | edge contrast 83.0%
+  val  scale 2.0: PSNR noisy 21.08 -> net 42.99 dB | TCoh(8x8 LF temporal err) 1.035e-3 | LF err 2.191e-3 | ghost err 10.37e-3 | grad err 9.73e-3 | edge contrast 79.8%
+  val  scale 3.0: PSNR noisy 21.03 -> net 41.45 dB | TCoh(8x8 LF temporal err) 1.299e-3 | LF err 2.872e-3 | ghost err 11.72e-3 | grad err 10.02e-3 | edge contrast 69.8%
+step 6050/8000 loss 0.0322 lr 2.26e-04 15494s
+step 6100/8000 loss 0.0344 lr 2.20e-04 15637s
+step 6150/8000 loss 0.0322 lr 2.14e-04 15778s
+step 6200/8000 loss 0.0316 lr 2.08e-04 15903s
+step 6250/8000 loss 0.0321 lr 2.02e-04 16034s
+step 6300/8000 loss 0.0314 lr 1.97e-04 16169s
+step 6350/8000 loss 0.0328 lr 1.91e-04 16285s
+step 6400/8000 loss 0.0330 lr 1.86e-04 16418s
+step 6450/8000 loss 0.0318 lr 1.81e-04 16561s
+step 6500/8000 loss 0.0330 lr 1.76e-04 16689s
+step 6550/8000 loss 0.0323 lr 1.71e-04 16921s
+step 6600/8000 loss 0.0328 lr 1.66e-04 17074s
+step 6650/8000 loss 0.0316 lr 1.62e-04 17205s
+step 6700/8000 loss 0.0324 lr 1.57e-04 17335s
+step 6750/8000 loss 0.0315 lr 1.53e-04 17438s
+step 6800/8000 loss 0.0315 lr 1.49e-04 17538s
+step 6850/8000 loss 0.0330 lr 1.45e-04 17650s
+step 6900/8000 loss 0.0321 lr 1.41e-04 17751s
+step 6950/8000 loss 0.0321 lr 1.38e-04 17863s
+step 7000/8000 loss 0.0312 lr 1.34e-04 17969s
+step 7050/8000 loss 0.0317 lr 1.31e-04 18067s
+step 7100/8000 loss 0.0318 lr 1.28e-04 18179s
+step 7150/8000 loss 0.0317 lr 1.25e-04 18287s
+step 7200/8000 loss 0.0323 lr 1.22e-04 18393s
+step 7250/8000 loss 0.0328 lr 1.19e-04 18503s
+step 7300/8000 loss 0.0338 lr 1.17e-04 18619s
+step 7350/8000 loss 0.0325 lr 1.15e-04 18730s
+step 7400/8000 loss 0.0324 lr 1.12e-04 18837s
+step 7450/8000 loss 0.0322 lr 1.10e-04 18947s
+step 7500/8000 loss 0.0325 lr 1.09e-04 19051s
+step 7550/8000 loss 0.0318 lr 1.07e-04 19161s
+step 7600/8000 loss 0.0313 lr 1.06e-04 19273s
+step 7650/8000 loss 0.0324 lr 1.04e-04 19376s
+step 7700/8000 loss 0.0317 lr 1.03e-04 19484s
+step 7750/8000 loss 0.0313 lr 1.02e-04 19589s
+step 7800/8000 loss 0.0311 lr 1.01e-04 19711s
+step 7850/8000 loss 0.0304 lr 1.01e-04 19822s
+step 7900/8000 loss 0.0316 lr 1.00e-04 19926s
+step 7950/8000 loss 0.0330 lr 1.00e-04 20043s
+step 8000/8000 loss 0.0315 lr 1.00e-04 20144s
+eval @ 8000
+  fast scale 1.0: PSNR noisy 21.39 -> net 44.04 dB | TCoh(8x8 LF temporal err) 1.472e-3 | LF err 1.648e-3 | ghost err 7.78e-3 | grad err 9.80e-3 | edge contrast 84.0%
+  fast scale 1.5: PSNR noisy 21.37 -> net 43.49 dB | TCoh(8x8 LF temporal err) 1.705e-3 | LF err 1.837e-3 | ghost err 8.48e-3 | grad err 9.78e-3 | edge contrast 79.5%
+  fast scale 2.0: PSNR noisy 21.36 -> net 42.70 dB | TCoh(8x8 LF temporal err) 2.016e-3 | LF err 2.216e-3 | ghost err 9.39e-3 | grad err 9.82e-3 | edge contrast 74.7%
+  fast scale 3.0: PSNR noisy 21.33 -> net 41.53 dB | TCoh(8x8 LF temporal err) 2.632e-3 | LF err 2.763e-3 | ghost err 10.84e-3 | grad err 9.98e-3 | edge contrast 63.8%
+  val  scale 1.0: PSNR noisy 21.11 -> net 44.41 dB | TCoh(8x8 LF temporal err) 0.840e-3 | LF err 1.736e-3 | ghost err 8.18e-3 | grad err 9.56e-3 | edge contrast 85.6%
+  val  scale 1.5: PSNR noisy 21.10 -> net 43.73 dB | TCoh(8x8 LF temporal err) 0.917e-3 | LF err 1.933e-3 | ghost err 9.02e-3 | grad err 9.61e-3 | edge contrast 83.1%
+  val  scale 2.0: PSNR noisy 21.08 -> net 43.01 dB | TCoh(8x8 LF temporal err) 1.017e-3 | LF err 2.191e-3 | ghost err 10.20e-3 | grad err 9.70e-3 | edge contrast 79.7%
+  val  scale 3.0: PSNR noisy 21.03 -> net 41.45 dB | TCoh(8x8 LF temporal err) 1.262e-3 | LF err 2.895e-3 | ghost err 11.51e-3 | grad err 9.98e-3 | edge contrast 69.8%
+done
