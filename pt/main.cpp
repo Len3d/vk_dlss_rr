@@ -64,8 +64,9 @@ struct alignas(16) Params {
     uint32_t numLights, envW, envH, envOn;
     float envCos, envSin, envScale, preExposure;
     float pEnv, pixelSpread, texBias; uint32_t skyFallback;
+    uint32_t maskOn, padM[3];
 };
-static_assert(sizeof(Params) == 288, "cbuffer layout");
+static_assert(sizeof(Params) == 304, "cbuffer layout");
 
 static HWND g_hwnd;
 static uint32_t g_dispW = 1600, g_dispH = 900;
@@ -82,12 +83,18 @@ static float g_testPathScale = 1.0f; // fraction of the fly-through path covered
 static int g_denoiser = 5;          // 0 = conv U-Net, 1 = DLSS-RR, 2 = none (bilinear), 3 = transformer, 4 = SVGF + FSR1, 5 = transformer-SR (default)
 static float g_scaleOverride = 0;   // >0: custom-denoiser upscale factor override
 static bool g_ovJit = false; static float g_ovJx = 0, g_ovJy = 0; // forced jitter (dump reference accumulation)
+// adaptive reference: per-pixel display-space standard error target (0 = fixed spp), batch spp, minimum spp; --dump-spp is the max
+static bool g_noPresent = false;
+static int g_maskOn = 0; static float g_refNoise = 0; static int g_refBatch = 256, g_refMinSpp = 4096;
 static int g_bench = 0;             // --bench N: GPU timestamp benchmark of every denoiser over N flythrough frames
 static bool g_int8 = true;         // int8 tensor-core convs for the layers where int8 is both lossless and faster (--fp16 disables) (calibrated by train/calib.py)
 static bool g_mma = true;          // fp16 tensor-core (VK_KHR_cooperative_matrix) denoiser kernels; --fp32 selects the original fp32 kernels
+static bool g_svTaa = true;        // SVGF + FSR1 only: jittered rendering + display-res temporal anti-aliasing (key Y, --no-svgf-taa)
 static uint32_t g_dnFix = 0;       // learned denoisers: bit0 = 4-tap same-surface history fetch, bit1 = speed-adaptive history clip (key G)
 static bool g_dumpFast = false;     // dump mode: fast mouse-look-like trajectories at 30 FPS
 static bool g_dumpFocus = false;    // dump mode: trajectories that orbit and look at the (glossy / mirror) spheres
+static bool g_dumpStatic = false;   // dump mode: static camera (first pose held), one converged reference (1-frame ref file) shared by all frames
+static bool g_dumpReuseRef = false; // dump mode: keep existing s*_ref.bin / s*_meta.txt, only render the noisy inputs (e.g. extra scales)
 static bool g_dumpDn = false;       // dump mode: also record the GPU denoiser output (for shader/PyTorch parity checks)
 static uint32_t g_refRng = 0;       // dump mode: RNG stream offset for the reference (independent re-renders measure reference noise)
 static bool g_dumpPool = false;     // dump mode: also write the transformer-SR activation pool after frame 0 (layer-by-layer parity debugging)
@@ -97,7 +104,11 @@ static float g_jsx = -1.0f, g_jsy = -1.0f; // sign applied to the jitter handed 
 static std::string g_sceneArg = "cornell"; // cornell | proc:<seed> | path or short name of an OBJ / glTF scene
 static std::string g_envArg, g_assets;      // HDRI override; assets root
 static float g_envScaleArg = -1, g_envRot = 0, g_sceneScale = 0, g_expArg = 0, g_fovY = 60.0f; static bool g_envRotFixed = false, g_measureExp = false;
+static bool g_authoredCam = false; // scene_info.json supplied the camera: keep it, and expose for the lit pixels only
 
+static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l);
+// keeps the window responsive (no "Not Responding" ghosting) during long non-interactive loops such as reference rendering
+static void PumpMessages() { MSG msg; while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessage(&msg); } }
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
@@ -129,7 +140,7 @@ public:
     VkFence fence = VK_NULL_HANDLE; VkCommandPool pool = VK_NULL_HANDLE; VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VkPipelineLayout pl = VK_NULL_HANDLE; VkPipeline psoPT = VK_NULL_HANDLE, psoTonemap = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE; VkDescriptorSet dset = VK_NULL_HANDLE;
-    Buf cb, vbuf, ibuf, tmbuf, matbuf, blasBuf, tlasBuf, readback, lightBuf, envDistBuf;
+    Buf cb, vbuf, ibuf, tmbuf, matbuf, blasBuf, tlasBuf, readback, lightBuf, envDistBuf, activeBuf;
     struct SceneTex { VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
     std::vector<SceneTex> sceneTex; SceneTex envTex; VkSampler samp = VK_NULL_HANDLE;
     float preExp = 1.0f;     // scene exposure normalization (radiance scale applied in the path tracer)
@@ -141,9 +152,9 @@ public:
     std::vector<std::string> ngxInstExts, ngxDevExts;
     Tex color, diffuse, specular, normRgh, depth, motion, expZ, dlssOut, ldr;
     // SVGF + FSR1 (non-learned baseline)
-    struct SvPC { uint32_t renderW, renderH, dispW, dispH, reset, cur, stepSize, src, writeHist, pad0; float alphaColor, alphaMoments, rcasSharp, phiColor, phiNormal, pad1; };
-    VkDescriptorSetLayout svDsl = VK_NULL_HANDLE; VkPipelineLayout svPl = VK_NULL_HANDLE; VkDescriptorSet svSet = VK_NULL_HANDLE; VkPipeline psoSv[6] = {};
-    Tex svPrevDepth, svPrevNrm, svHistI[2], svHistM[2], svTmp[2], svOut, svEasu; uint32_t svCur = 0; bool useSvgf = false;
+    struct SvPC { uint32_t renderW, renderH, dispW, dispH, reset, cur, stepSize, src, writeHist, taaOn; float alphaColor, alphaMoments, rcasSharp, phiColor, phiNormal, pad1, jitterX, jitterY, taaAlpha, pad2; };
+    VkDescriptorSetLayout svDsl = VK_NULL_HANDLE; VkPipelineLayout svPl = VK_NULL_HANDLE; VkDescriptorSet svSet = VK_NULL_HANDLE; VkPipeline psoSv[7] = {};
+    Tex svPrevDepth, svPrevNrm, svHistI[2], svHistM[2], svTmp[2], svOut, svEasu, svTaa[2]; uint32_t svCur = 0; bool useSvgf = false;
     uint32_t renderW = 0, renderH = 0;
 
     // learned denoiser
@@ -405,6 +416,7 @@ public:
         for (uint32_t i = 6; i <= 7; ++i) add(i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
         for (uint32_t i = 8; i <= 15; ++i) add(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         add(16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); add(17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); add(18, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); add(19, VK_DESCRIPTOR_TYPE_SAMPLER);
+        add(21, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
         add(20, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); b.back().descriptorCount = kMaxSceneTex;
         std::vector<VkDescriptorBindingFlags> bf(b.size(), 0); bf.back() = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
         VkDescriptorSetLayoutBindingFlagsCreateInfo bfi = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO }; bfi.bindingCount = (uint32_t)bf.size(); bfi.pBindingFlags = bf.data();
@@ -458,17 +470,17 @@ public:
             }
             useMma = mmaOk && g_mma; useInt8 = useMma && mma8Ok && g_int8;
         }
-        // SVGF + FSR1: 15 storage-image bindings (9..11 are ping-pong pairs) + push constants
+        // SVGF + FSR1 (+ TAA): 16 storage-image bindings (9..11 and 15 are ping-pong pairs) + push constants
         {
             std::vector<VkDescriptorSetLayoutBinding> d;
-            for (uint32_t i = 0; i <= 14; ++i) { VkDescriptorSetLayoutBinding x = {}; x.binding = i; x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; x.descriptorCount = (i >= 9 && i <= 11) ? 2 : 1; x.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; d.push_back(x); }
+            for (uint32_t i = 0; i <= 15; ++i) { VkDescriptorSetLayoutBinding x = {}; x.binding = i; x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; x.descriptorCount = ((i >= 9 && i <= 11) || i == 15) ? 2 : 1; x.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; d.push_back(x); }
             VkDescriptorSetLayoutCreateInfo sli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO }; sli.bindingCount = (uint32_t)d.size(); sli.pBindings = d.data();
             Check(vkCreateDescriptorSetLayout(dev, &sli, nullptr, &svDsl), "svgf set layout");
             VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SvPC) };
             VkPipelineLayoutCreateInfo spli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }; spli.setLayoutCount = 1; spli.pSetLayouts = &svDsl; spli.pushConstantRangeCount = 1; spli.pPushConstantRanges = &pcr;
             Check(vkCreatePipelineLayout(dev, &spli, nullptr, &svPl), "svgf pipeline layout");
-            const char* names[6] = { "SvTemporal", "SvVariance", "SvAtrous", "SvModulate", "FsrEasu", "FsrRcas" };
-            for (int k = 0; k < 6; ++k) {
+            const char* names[7] = { "SvTemporal", "SvVariance", "SvAtrous", "SvModulate", "FsrEasu", "FsrRcas", "SvTaa" };
+            for (int k = 0; k < 7; ++k) {
                 auto code = ReadSpv(dir + names[k] + ".spv");
                 VkShaderModuleCreateInfo mi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO }; mi.codeSize = code.size() * 4; mi.pCode = code.data();
                 VkShaderModule sm; Check(vkCreateShaderModule(dev, &mi, nullptr, &sm), names[k]);
@@ -477,7 +489,7 @@ public:
                 Check(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &psoSv[k]), names[k]); vkDestroyShaderModule(dev, sm, nullptr);
             }
         }
-        VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 }, { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 },         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10 + kMaxSceneTex }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 27 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
+        VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 }, { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 },         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10 + kMaxSceneTex }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
                 VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO }; dpi.maxSets = 3; dpi.poolSizeCount = 6; dpi.pPoolSizes = ps;
         Check(vkCreateDescriptorPool(dev, &dpi, nullptr, &dpool), "descriptor pool");
         VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO }; dai.descriptorPool = dpool; dai.descriptorSetCount = 1; dai.pSetLayouts = &dsl;
@@ -554,7 +566,7 @@ public:
                 XMFLOAT3 mn, mx; Bounds(scene, 0, mn, mx);
                 float diag = sqrtf((mx.x - mn.x) * (mx.x - mn.x) + (mx.y - mn.y) * (mx.y - mn.y) + (mx.z - mn.z) * (mx.z - mn.z));
                 float sc = g_sceneScale > 0 ? g_sceneScale : diag > 500 ? 0.01f : 1.0f; // most centimetre-unit scenes are hundreds of units across
-                if (sc != 1.0f) for (auto& v : scene.v) for (int k = 0; k < 3; ++k) v.p[k] *= sc;
+                if (sc != 1.0f) { for (auto& v : scene.v) for (int k = 0; k < 3; ++k) v.p[k] *= sc; for (auto& m : scene.mats) for (float& sg : m.sigma) sg /= sc; }
                 scene.name = fs::path(path).stem().string();
                 // converted scenes (tools/*2gltf.py) ship scene_info.json with the authored camera, plus an optional env.hdr
                 fs::path dir = fs::path(path).parent_path();
@@ -592,7 +604,7 @@ public:
             placer.Init(scene, bvh);
             SRng r(1234); XMFLOAT3 p; float y, pt; placer.Spot(r, p, y, pt);
             scene.start = { p.x, p.y, p.z, y, pt };
-            if (authoredCam) scene.start = authoredStart;
+            if (authoredCam) { scene.start = authoredStart; g_authoredCam = true; placer.SetAuthored(authoredStart); }
             float ext = std::max({ scene.bmax.x - scene.bmin.x, scene.bmax.y - scene.bmin.y, scene.bmax.z - scene.bmin.z });
             moveScale = std::clamp(ext / 8.0f, 0.5f, 6.0f);
         }
@@ -626,7 +638,7 @@ public:
         uint32_t nTri = (uint32_t)scene.i.size() / 3, nMask = nTri - scene.nOpaque;
         VkAccelerationStructureGeometryKHR geo[2] = {};
         for (int k = 0; k < 2; ++k) {
-            VkAccelerationStructureGeometryKHR& g = geo[k]; g.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR; g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR; g.flags = k == 0 ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+            VkAccelerationStructureGeometryKHR& g = geo[k]; g.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR; g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR; g.flags = k == 0 ? VK_GEOMETRY_OPAQUE_BIT_KHR : VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
             g.geometry.triangles = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR };
             g.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT; g.geometry.triangles.vertexData.deviceAddress = vbuf.addr; g.geometry.triangles.vertexStride = sizeof(Vertex);
             g.geometry.triangles.maxVertex = (uint32_t)scene.v.size() - 1; g.geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
@@ -681,6 +693,12 @@ public:
         for (int i = 0; i < 8; ++i) { ii[2 + i] = { VK_NULL_HANDLE, storage[i]->view, VK_IMAGE_LAYOUT_GENERAL }; auto x = base(8 + i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); x.pImageInfo = &ii[2 + i]; w.push_back(x); }
         VkDescriptorBufferInfo bi2[2] = { { lightBuf.b, 0, VK_WHOLE_SIZE }, { envDistBuf.b, 0, VK_WHOLE_SIZE } };
         for (int i = 0; i < 2; ++i) { auto x = base(16 + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); x.pBufferInfo = &bi2[i]; w.push_back(x); }
+        if (activeBuf.size < (VkDeviceSize)renderW * renderH * 4) {
+            FreeBuf(activeBuf); activeBuf = MakeBuffer((VkDeviceSize)renderW * renderH * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+            memset(activeBuf.map, 0xff, (size_t)activeBuf.size);
+        }
+        VkDescriptorBufferInfo biA = { activeBuf.b, 0, VK_WHOLE_SIZE };
+        { auto x = base(21, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); x.pBufferInfo = &biA; w.push_back(x); }
         VkDescriptorImageInfo envI = { VK_NULL_HANDLE, envTex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }, sampI = { samp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
         { auto x = base(18, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); x.pImageInfo = &envI; w.push_back(x); }
         { auto x = base(19, VK_DESCRIPTOR_TYPE_SAMPLER); x.pImageInfo = &sampI; w.push_back(x); }
@@ -699,18 +717,19 @@ public:
         vkUpdateDescriptorSets(dev, (uint32_t)d.size(), d.data(), 0, nullptr);
 
         // SVGF set
-        Tex* st[18] = { &color, &diffuse, &specular, &normRgh, &depth, &motion, &expZ, &svPrevDepth, &svPrevNrm, &svHistI[0], &svHistI[1], &svHistM[0], &svHistM[1], &svTmp[0], &svTmp[1], &svOut, &svEasu, &dlssOut };
-        VkDescriptorImageInfo si[18]; std::vector<VkWriteDescriptorSet> sw;
-        for (int i = 0; i < 18; ++i) si[i] = { VK_NULL_HANDLE, st[i]->view, VK_IMAGE_LAYOUT_GENERAL };
-        for (uint32_t b = 0, k = 0; b <= 14; ++b) {
+        Tex* st[20] = { &color, &diffuse, &specular, &normRgh, &depth, &motion, &expZ, &svPrevDepth, &svPrevNrm, &svHistI[0], &svHistI[1], &svHistM[0], &svHistM[1], &svTmp[0], &svTmp[1], &svOut, &svEasu, &dlssOut, &svTaa[0], &svTaa[1] };
+        VkDescriptorImageInfo si[20]; std::vector<VkWriteDescriptorSet> sw;
+        for (int i = 0; i < 20; ++i) si[i] = { VK_NULL_HANDLE, st[i]->view, VK_IMAGE_LAYOUT_GENERAL };
+        for (uint32_t b = 0, k = 0; b <= 15; ++b) {
             VkWriteDescriptorSet x = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }; x.dstSet = svSet; x.dstBinding = b; x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            x.descriptorCount = (b >= 9 && b <= 11) ? 2 : 1; x.pImageInfo = &si[k]; k += x.descriptorCount; sw.push_back(x);
+            x.descriptorCount = ((b >= 9 && b <= 11) || b == 15) ? 2 : 1; x.pImageInfo = &si[k]; k += x.descriptorCount; sw.push_back(x);
         }
         vkUpdateDescriptorSets(dev, (uint32_t)sw.size(), sw.data(), 0, nullptr);
     }
 
-    void RunSvgf() {
+    void RunSvgf(float jx, float jy) {
         SvPC p = {}; p.renderW = renderW; p.renderH = renderH; p.dispW = g_dispW; p.dispH = g_dispH; p.reset = resetHistory ? 1 : 0; p.cur = svCur;
+        p.taaOn = g_svTaa ? 1 : 0; p.jitterX = jx; p.jitterY = jy; p.taaAlpha = 0.1f;
         p.alphaColor = 0.2f; p.alphaMoments = 0.2f; p.rcasSharp = 0.2f; p.phiColor = 4.0f; p.phiNormal = 128.0f;
         auto run = [&](int k, uint32_t w, uint32_t h, const char* name) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, psoSv[k]); vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, svPl, 0, 1, &svSet, 0, nullptr);
@@ -721,7 +740,9 @@ public:
         static const char* an[5] = { "svgf atrous 1", "svgf atrous 2", "svgf atrous 3", "svgf atrous 4", "svgf atrous 5" };
         for (uint32_t i = 0; i < 5; ++i) { p.stepSize = 1u << i; p.src = (i & 1) ? 0 : 1; p.writeHist = i == 0; run(2, renderW, renderH, an[i]); }
         p.src = 0; p.writeHist = 0; run(3, renderW, renderH, "svgf modulate");
-        run(4, g_dispW, g_dispH, "fsr1 easu"); run(5, g_dispW, g_dispH, "fsr1 rcas");
+        run(4, g_dispW, g_dispH, "fsr1 easu");
+        if (g_svTaa) run(6, g_dispW, g_dispH, "svgf taa");
+        run(5, g_dispW, g_dispH, "fsr1 rcas");
         svCur ^= 1;
     }
 
@@ -1151,7 +1172,7 @@ public:
     void Configure() {
         ReleaseDlss();
         Flush();
-        for (Tex* t : { &color, &diffuse, &specular, &normRgh, &depth, &motion, &expZ, &dlssOut, &ldr, &svPrevDepth, &svPrevNrm, &svHistI[0], &svHistI[1], &svHistM[0], &svHistM[1], &svTmp[0], &svTmp[1], &svOut, &svEasu }) FreeTex(*t);
+        for (Tex* t : { &color, &diffuse, &specular, &normRgh, &depth, &motion, &expZ, &dlssOut, &ldr, &svPrevDepth, &svPrevNrm, &svHistI[0], &svHistI[1], &svHistM[0], &svHistM[1], &svTmp[0], &svTmp[1], &svOut, &svEasu, &svTaa[0], &svTaa[1] }) FreeTex(*t);
         noDn = mode >= 0 && g_denoiser == 2;
         useSvgf = mode >= 0 && g_denoiser == 4;
         useCustom = mode >= 0 && !noDn && !useSvgf && (g_denoiser == 0 || g_denoiser == 3 || g_denoiser == 5 || !ngxReady);
@@ -1173,7 +1194,7 @@ public:
             }
             renderW = ow; renderH = oh;
         }
-        printf("Mode: %s, denoiser %s, render %ux%u -> display %ux%u\n", ModeName(mode), (mode < 0 || noDn) ? "none (bilinear)" : useSvgf ? "SVGF + FSR1" : useTfSR ? "transformer-SR (native learned upscaling)" : useTf ? "transformer" : useCustom ? "custom" : "DLSS-RR", renderW, renderH, g_dispW, g_dispH);
+        printf("Mode: %s, denoiser %s, render %ux%u -> display %ux%u\n", ModeName(mode), (mode < 0 || noDn) ? "none (bilinear)" : (useSvgf && g_svTaa) ? "SVGF + FSR1 + TAA" : useSvgf ? "SVGF + FSR1" : useTfSR ? "transformer-SR (native learned upscaling)" : useTf ? "transformer" : useCustom ? "custom" : "DLSS-RR", renderW, renderH, g_dispW, g_dispH);
 
         color = MakeTex(renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         diffuse = MakeTex(renderW, renderH, VK_FORMAT_R8G8B8A8_UNORM);
@@ -1189,6 +1210,7 @@ public:
             svPrevDepth = MakeTex(sw, sh, VK_FORMAT_R32_SFLOAT); svPrevNrm = MakeTex(sw, sh, VK_FORMAT_R16G16B16A16_SFLOAT);
             for (int i = 0; i < 2; ++i) { svHistI[i] = MakeTex(sw, sh, VK_FORMAT_R16G16B16A16_SFLOAT); svHistM[i] = MakeTex(sw, sh, VK_FORMAT_R32G32B32A32_SFLOAT); svTmp[i] = MakeTex(sw, sh, VK_FORMAT_R16G16B16A16_SFLOAT); }
             svOut = MakeTex(sw, sh, VK_FORMAT_R16G16B16A16_SFLOAT); svEasu = MakeTex(useSvgf ? g_dispW : 1, useSvgf ? g_dispH : 1, VK_FORMAT_R16G16B16A16_SFLOAT);
+            for (int i = 0; i < 2; ++i) svTaa[i] = MakeTex(useSvgf ? g_dispW : 1, useSvgf ? g_dispH : 1, VK_FORMAT_R16G16B16A16_SFLOAT);
         }
         LayoutDenoiser();
         WriteDescriptors();
@@ -1275,6 +1297,7 @@ public:
                 reconf = true; if (mode < 0) mode = 1;
             }
             else if (k == 'G') { g_dnFix = (g_dnFix + 1) & 3; printf("learned-denoiser history fix: 4-tap %s, fast clip %s\n", g_dnFix & 1 ? "on" : "off", g_dnFix & 2 ? "on" : "off"); }
+            else if (k == 'Y') { g_svTaa = !g_svTaa; resetHistory = true; printf("SVGF + FSR1 temporal anti-aliasing: %s\n", g_svTaa ? "on" : "off"); }
             else if (k == 'P') autoCam = !autoCam;
             else if (k == VK_OEM_PLUS || k == VK_ADD) exposure *= 1.25f;
             else if (k == VK_OEM_MINUS || k == VK_SUBTRACT) exposure /= 1.25f;
@@ -1309,7 +1332,7 @@ public:
 
         { auto now = std::chrono::steady_clock::now(); if (havePrevT) frameMs = std::clamp(std::chrono::duration<float, std::milli>(now - lastRenderT).count(), 0.5f, 100.f); lastRenderT = now; havePrevT = true; }
         float jx = 0, jy = 0;
-        if (mode >= 0 && !noDn && !useSvgf) {  // SVGF + FSR1 is a spatial upscaler: no sub-pixel jitter
+        if (mode >= 0 && !noDn && (!useSvgf || g_svTaa)) {  // plain SVGF + FSR1 is a spatial upscaler: jitter only when its TAA is on
             float scale = (float)g_dispW / renderW;             uint32_t phases = g_jitterPhases ? g_jitterPhases : (uint32_t)(8 * ceilf(scale * scale));
             uint32_t idx = frameIdx % phases + 1; jx = Halton(idx, 2) - 0.5f; jy = Halton(idx, 3) - 0.5f;
         }
@@ -1323,14 +1346,16 @@ public:
         P.numLights = (uint32_t)scene.lights.size(); P.envOn = scene.env.w ? 1 : 0; P.envW = scene.env.w; P.envH = scene.env.h;
         P.envCos = cosf(XMConvertToRadians(g_envRot)); P.envSin = sinf(XMConvertToRadians(g_envRot)); P.envScale = scene.envScale; P.preExposure = preExp;
         P.pEnv = !P.envOn ? 0.0f : P.numLights ? 0.5f : 1.0f;
-        P.pixelSpread = 2 * P.tanHalfFov / renderH; P.texBias = log2f((float)renderW / g_dispW); P.skyFallback = scene.cornell ? 1 : 0;
+        P.pixelSpread = 2 * P.tanHalfFov / renderH; P.texBias = log2f((float)renderW / g_dispW); P.skyFallback = scene.cornell ? 1 : 0; P.maskOn = (uint32_t)g_maskOn;
         memcpy(cb.map, &P, sizeof(P));
         dbg.vp = vp; dbg.prevVp = P.prevViewProj; dbg.cam = camPos; dbg.fwd = fwd; XMStoreFloat3(&dbg.right, r); XMStoreFloat3(&dbg.up, u);
         dbg.prevCam = havePrev ? prevCamPos : camPos; dbg.prevFwd = havePrev ? prevCamFwd : fwd; dbg.jx = jx; dbg.jy = jy; dbg.tanH = P.tanHalfFov; dbg.aspect = aspect;
         prevCamPos = camPos; prevCamFwd = fwd;
 
         uint32_t imgIdx = 0; bool canPresent = false;
-        if (swap) { VkResult ar = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, acquireSem, VK_NULL_HANDLE, &imgIdx); canPresent = ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR; }
+        // reference batches are not presented (list-mode batches hold packed per-replica slots, not an image); the dump loop shows the
+        // running per-pixel mean with ShowRefPreview instead
+        if (swap && !g_noPresent) { VkResult ar = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, acquireSem, VK_NULL_HANDLE, &imgIdx); canPresent = ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR; }
 
         BeginCmd();
         if (tsPool) { vkCmdResetQueryPool(cmd, tsPool, 0, kTs); tsN = 0; TS("start"); }
@@ -1346,7 +1371,7 @@ public:
             RunDenoiser(jx, jy); resetHistory = false; Barrier(); TS("dn final blend");
         }
         else if (mode >= 0 && useSvgf) {
-            RunSvgf(); resetHistory = false;
+            RunSvgf(jx, jy); resetHistory = false;
         }
         else if (mode >= 0 && !useCustom && !noDn) {
             auto res =  [&](Tex& t, bool rw) { return NVSDK_NGX_Create_ImageView_Resource_VK(t.view, t.img, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }, t.fmt, t.w, t.h, rw); };
@@ -1389,6 +1414,37 @@ public:
         }
 
         prevVP = vp; havePrev = true; frameIdx++;
+        if (swap) PumpMessages();
+    }
+
+    // Presents an HDR image (display resolution, linear RGB) through the tonemap pass: uploads it into `color` (the tonemap source when
+    // mode < 0) and reuses the constants of the last Render.
+    Buf previewBuf;
+    void ShowRefPreview(const std::vector<float>& rgb) {
+        PumpMessages();
+        if (!swap || mode >= 0 || g_quit) return;
+        const size_t np = (size_t)g_dispW * g_dispH;
+        if (previewBuf.size < np * 8) { FreeBuf(previewBuf); previewBuf = MakeBuffer(np * 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true); }
+        uint16_t* d = (uint16_t*)previewBuf.map;
+        for (size_t i = 0; i < np; ++i) { for (int c = 0; c < 3; ++c) d[i * 4 + c] = F2H(rgb[i * 3 + c]); d[i * 4 + 3] = 0x3c00; }
+        uint32_t imgIdx = 0; VkResult ar = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, acquireSem, VK_NULL_HANDLE, &imgIdx);
+        if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) return;
+        BeginCmd();
+        VkBufferImageCopy c = {}; c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; c.imageExtent = { g_dispW, g_dispH, 1 };
+        vkCmdCopyBufferToImage(cmd, previewBuf.b, color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        Barrier();
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, psoTonemap); vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &dset, 0, nullptr);
+        vkCmdDispatch(cmd, (g_dispW + 7) / 8, (g_dispH + 7) / 8, 1);
+        Barrier();
+        VkImage bb = swapImgs[imgIdx];
+        ImageBarrier(bb, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit bl = {}; bl.srcSubresource = bl.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        bl.srcOffsets[1] = { (int32_t)std::min(g_dispW, swapExt.width), (int32_t)std::min(g_dispH, swapExt.height), 1 }; bl.dstOffsets[1] = bl.srcOffsets[1];
+        vkCmdBlitImage(cmd, ldr.img, VK_IMAGE_LAYOUT_GENERAL, bb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+        ImageBarrier(bb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        Submit(acquireSem, renderDone[imgIdx]);
+        VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR }; pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &renderDone[imgIdx]; pi.swapchainCount = 1; pi.pSwapchains = &swap; pi.pImageIndices = &imgIdx;
+        vkQueuePresentKHR(queue, &pi);
     }
 
     // ------------------------------------------------------------ automated flythrough test
@@ -1725,13 +1781,17 @@ public:
         Render(true);
         auto c = ReadRB(rbCol); const uint16_t* h = (const uint16_t*)c.data();
         // 8x8 box filter first: at 8 spp many pixels are zero-noise, which would drag a per-pixel log-average far down
-        const int B = 8; int bw = renderW / B, bh = renderH / B; double sl = 0;
+        const int B = 8; int bw = renderW / B, bh = renderH / B; double sl = 0; int nb = 0;
+        // authored views often frame an object against a black backdrop: average only the lit blocks there
+        const double floorL = g_authoredCam ? 1e-3 : 0.0;
         for (int by = 0; by < bh; ++by) for (int bx = 0; bx < bw; ++bx) {
             double s = 0;
             for (int y = by * B; y < by * B + B; ++y) for (int x = bx * B; x < bx * B + B; ++x) { size_t i = (size_t)y * renderW + x; s += 0.2126f * H2F(h[i * 4]) + 0.7152f * H2F(h[i * 4 + 1]) + 0.0722f * H2F(h[i * 4 + 2]); }
-            sl += log(std::max(s / (B * B), 1e-4));
+            s /= B * B; if (s < floorL) continue;
+            sl += log(std::max(s, 1e-4)); ++nb;
         }
-        float avg = (float)exp(sl / std::max(1, bw * bh));
+        if (nb < bw * bh / 20) { sl += log(1e-4) * (bw * bh - nb); nb = bw * bh; } // (nearly) all black: fall back to the plain average
+        float avg = (float)exp(sl / std::max(1, nb));
         g_lastLogAvg = avg;
         mode = sm; g_spp = ss; preExp = sp; g_skipDn = sk; g_clampMax = cm; captureAux = ca; Configure();
         return std::clamp(kExpKey / std::max(avg, 1e-6f), 1.0f / 64, 64.0f);
@@ -1802,10 +1862,39 @@ public:
         { std::error_code ec; fs::create_directories(dir, ec); if (!fs::is_directory(dir)) { printf("Cannot create dump dir %s\n", dir.c_str()); return 2; } }
         if (scales.empty()) scales = { 1.0f, 1.5f, 2.0f };
         if (!g_dumpDn) g_denoiser = 0; autoCam = false;
-        const int K = 16; int perSample = std::max(1, refSpp / K);
+        const int K = 16;
         for (int sq = 0; sq < seqs; ++sq) {
             int cls; bool orbit = g_dumpFocus;
-            auto traj = scene.cornell ? GenTraj(seed, sq, frames, cls) : GenTrajScene(placer, seed, sq, frames, g_dumpFast, g_dumpFocus ? 1 : -1, cls, orbit);
+            char name[512]; FILE* f = nullptr;
+            std::vector<Pose> traj;
+            if (g_dumpReuseRef) {
+                // regenerate the trajectory the reference was rendered with: the dump tried seed + 7919 * tr (tr < 6) and kept one,
+                // identified by its first pose in the meta file; exposure and environment rotation are taken from the meta file
+                sprintf_s(name, "%s\\s%d_meta.txt", dir.c_str(), sq); FILE* mf = nullptr; fopen_s(&mf, name, "r");
+                if (!mf) { printf("reuse-ref: missing %s\n", name); return 4; }
+                float mp[5] = {}, mExp = 0, mRot = 0; int got = 0; char line[256];
+                while (fgets(line, sizeof line, mf)) {
+                    if (sscanf_s(line, "pose %f %f %f %f %f", &mp[0], &mp[1], &mp[2], &mp[3], &mp[4]) == 5) got |= 1;
+                    else if (sscanf_s(line, "preExp %f", &mExp) == 1) got |= 2;
+                    else if (sscanf_s(line, "envRot %f", &mRot) == 1) got |= 4;
+                }
+                fclose(mf);
+                sprintf_s(name, "%s\\s%d_ref.bin", dir.c_str(), sq);
+                std::error_code ec; const auto rsz = fs::file_size(name, ec);
+                if (got != 7 || ec || rsz != 24 + (uintmax_t)(g_dumpStatic ? 1 : frames) * g_dispW * g_dispH * 12) { printf("reuse-ref: bad meta/ref for seq %d\n", sq); return 4; }
+                for (int tr = 0; tr < (scene.cornell ? 1 : 6) && traj.empty(); ++tr) {
+                    int c2; bool o2 = g_dumpFocus;
+                    auto t2 = scene.cornell ? GenTraj(seed, sq, frames, c2) : GenTrajScene(placer, seed + 7919 * tr, sq, frames, g_dumpFast, g_dumpFocus ? 1 : -1, c2, o2);
+                    const float q[5] = { t2[0].x, t2[0].y, t2[0].z, t2[0].yaw, t2[0].pitch };
+                    bool ok = true; for (int k = 0; k < 5; ++k) ok &= fabsf(q[k] - mp[k]) < 2e-4f;
+                    if (ok) { traj = std::move(t2); cls = c2; orbit = o2; }
+                }
+                if (traj.empty()) { printf("reuse-ref: no trajectory matches the meta pose of seq %d\n", sq); return 4; }
+                if (g_dumpStatic) std::fill(traj.begin() + 1, traj.end(), traj[0]);
+                preExp = mExp; if (scene.env.w && !g_envRotFixed) g_envRot = mRot;
+                printf("seq %d class %d%s exposure %.3f (reusing reference)\n", sq, cls, orbit ? " orbit" : "", preExp);
+            } else {
+            traj = scene.cornell ? GenTraj(seed, sq, frames, cls) : GenTrajScene(placer, seed, sq, frames, g_dumpFast, g_dumpFocus ? 1 : -1, cls, orbit);
             SRng er((uint32_t)(seed * 977 + sq * 131 + 5));
             if (scene.env.w && !g_envRotFixed) g_envRot = er.R(0, 360);
             float expJ = exp2f(er.R(-0.7f, 0.7f)), me = 1;
@@ -1820,32 +1909,114 @@ public:
                 }
             }
             preExp = scene.cornell ? expJ : me * expJ;
-            printf("seq %d class %d%s exposure %.3f\n", sq, cls, orbit ? " orbit" : "", preExp);
+            if (g_dumpStatic) std::fill(traj.begin() + 1, traj.end(), traj[0]);
+            printf("seq %d class %d%s%s exposure %.3f\n", sq, cls, orbit ? " orbit" : "", g_dumpStatic ? " static" : "", preExp);
             {
                 char mn[512]; sprintf_s(mn, "%s\\s%d_meta.txt", dir.c_str(), sq); FILE* mf = nullptr; fopen_s(&mf, mn, "w");
-                if (mf) { fprintf(mf, "scene %s\nclass %d\norbit %d\npreExp %g\nenv %s\nenvScale %g\nenvRot %g\nseed %d\n", scene.name.c_str(), cls, orbit ? 1 : 0, preExp,
-                                  scene.env.w ? fs::path(scene.env.path).filename().string().c_str() : "none", scene.envScale, g_envRot, seed); fclose(mf); }
+                if (mf) { fprintf(mf, "scene %s\nclass %d\norbit %d\npreExp %g\nenv %s\nenvScale %g\nenvRot %g\nseed %d\npose %.4f %.4f %.4f %.4f %.4f\n", scene.name.c_str(), cls, orbit ? 1 : 0, preExp,
+                                  scene.env.w ? fs::path(scene.env.path).filename().string().c_str() : "none", scene.envScale, g_envRot, seed, traj[0].x, traj[0].y, traj[0].z, traj[0].yaw, traj[0].pitch); fclose(mf); }
             }
-            // reference: jittered accumulation of K x perSample spp
+            // reference: jittered accumulation of batches of `batch` spp. Adaptive mode (g_refNoise > 0): per-pixel batch-mean statistics give
+            // the standard error of the mean, propagated into display space (x/(1+x), gamma 2.2); pixels whose error (or a neighbour's) is
+            // above g_refNoise keep sampling until refSpp (max) is reached, converged pixels are masked off in the path tracer.
             mode = -1; g_skipDn = false; Configure();
-            char name[512]; sprintf_s(name, "%s\\s%d_ref.bin", dir.c_str(), sq);
-            FILE* f = nullptr; fopen_s(&f, name, "wb"); if (!f) { printf("Cannot write %s\n", name); return 2; } WriteHdr(f, frames, g_dispW, g_dispH, g_dispW, g_dispH);
-            std::vector<float> acc((size_t)g_dispW * g_dispH * 3); std::vector<float> rgb((size_t)g_dispW * g_dispH * 3);
-            for (int fr = 0; fr < frames; ++fr) {
-                SetPose(traj[fr]); std::fill(acc.begin(), acc.end(), 0.f); g_spp = perSample; g_ovJit = true; g_clampMax = g_refClamp;
-                for (int k = 0; k < K; ++k) {
-                    g_ovJx = Halton(k + 1, 2) - 0.5f; g_ovJy = Halton(k + 1, 3) - 0.5f; frameIdx = (1u << 20) + g_refRng * (1u << 24) + fr * K + k; havePrev = false;
+            sprintf_s(name, "%s\\s%d_ref.bin", dir.c_str(), sq);
+            const int refFrames = g_dumpStatic ? 1 : frames;  // static camera: one reference for every frame
+            fopen_s(&f, name, "wb"); if (!f) { printf("Cannot write %s\n", name); return 2; } WriteHdr(f, refFrames, g_dispW, g_dispH, g_dispW, g_dispH);
+            const bool adapt = g_refNoise > 0;
+            // batches start at `batch` spp; once the active set shrinks the batch spp grows (up to 64x) so the long tail of a few hard pixels
+            // does not cost hundreds of nearly empty dispatches. Batch means are weighted by their sample counts (unequal batches).
+            const int batch = adapt ? std::max(1, std::min(g_refBatch, refSpp)) : std::max(1, refSpp / K);
+            const int minB = adapt ? std::max(8, (g_refMinSpp + batch - 1) / batch) : std::max(1, refSpp / batch);
+            const size_t np = (size_t)g_dispW * g_dispH; const int W = (int)g_dispW, H = (int)g_dispH;
+            std::vector<double> s1(np * 3), s2(np * 3); std::vector<int> nb(np), ns(np); std::vector<uint8_t> need(np);
+            std::vector<float> rgb(np * 3); uint32_t* act = (uint32_t*)activeBuf.map;
+            double sppSum = 0, capSum = 0, errMax = 0; int sppMax = 0, batchesTot = 0; const auto tRef = std::chrono::steady_clock::now();
+            auto pixErr = [&](size_t i) {
+                double e = 0; const int b = nb[i], n = ns[i]; if (b < 2) return 1e9;
+                for (int ch = 0; ch < 3; ++ch) {
+                    // per-sample variance from batch means m_j of n_j samples: sum n_j (m_j - mean)^2 / (b - 1); standard error = sqrt(var / n)
+                    double m = s1[i * 3 + ch] / n, var = std::max(0.0, (s2[i * 3 + ch] - m * s1[i * 3 + ch]) / (b - 1)), se = sqrt(var / n);
+                    double x = std::max(0.0, m), t = std::max(0.01, x / (1 + x)), d = (1 / 2.2) * pow(t, 1 / 2.2 - 1) / ((1 + x) * (1 + x));
+                    e = std::max(e, se * d);
+                }
+                return e;
+            };
+            for (int fr = 0; fr < refFrames; ++fr) {
+                SetPose(traj[fr]); g_ovJit = true; g_clampMax = g_refClamp; g_noPresent = true;
+                auto tPrev = std::chrono::steady_clock::now();
+                auto preview = [&]() {
+                    for (size_t i = 0; i < np; ++i) for (int ch = 0; ch < 3; ++ch) rgb[i * 3 + ch] = ns[i] ? (float)(s1[i * 3 + ch] / ns[i]) : 0.f;
+                    ShowRefPreview(rgb); tPrev = std::chrono::steady_clock::now();
+                };
+                std::fill(s1.begin(), s1.end(), 0.0); std::fill(s2.begin(), s2.end(), 0.0); std::fill(nb.begin(), nb.end(), 0); std::fill(ns.begin(), ns.end(), 0);
+                for (size_t i = 0; i < np; ++i) act[i] = 1;
+                size_t nActive = np; std::vector<uint32_t> list, slot;   // list mode: active pixels, and the pixel each output slot belongs to
+                for (int k = 0; k < 4096 && nActive; ++k) {
+                    const int bs = batch;
+                    // tail: when few pixels remain, replicate each over R threads (R independent batches per dispatch) to keep the GPU busy
+                    const bool tail = adapt && k >= minB && nActive * 4 <= np;
+                    if (tail) {
+                        list.clear(); for (size_t i = 0; i < np; ++i) if (act[i]) list.push_back((uint32_t)i);
+                        const size_t R = std::min<size_t>(64, np / list.size());
+                        slot.assign(np, 0xffffffffu);
+                        for (size_t j = 0; j < list.size(); ++j) for (size_t r = 0; r < R; ++r) slot[j * R + r] = list[j];
+                        for (size_t t = 0; t < np; ++t) act[t] = slot[t] == 0xffffffffu ? 0xffffffffu : ((slot[t] / W) << 16) | (slot[t] % W);
+                    }
+                    g_maskOn = !adapt ? 0 : tail ? 2 : 1; g_spp = (uint32_t)bs; ++batchesTot;
+                    g_ovJx = Halton(k + 1, 2) - 0.5f; g_ovJy = Halton(k + 1, 3) - 0.5f; frameIdx = (1u << 20) + g_refRng * (1u << 24) + fr * 4096 + k; havePrev = false;
                     Render(true);
                     auto c = ReadRB(rbCol); const uint16_t* h = (const uint16_t*)c.data();
-                    for (size_t i = 0; i < (size_t)g_dispW * g_dispH; ++i) for (int ch = 0; ch < 3; ++ch) acc[i * 3 + ch] += H2F(h[i * 4 + ch]);
+                    auto addB = [&](size_t i, size_t t) {
+                        ++nb[i]; ns[i] += bs;
+                        for (int ch = 0; ch < 3; ++ch) { double v = H2F(h[t * 4 + ch]); s1[i * 3 + ch] += bs * v; s2[i * 3 + ch] += bs * v * v; }
+                    };
+                    if (tail) { for (size_t t = 0; t < np && slot[t] != 0xffffffffu; ++t) addB(slot[t], t); for (size_t i = 0; i < np; ++i) act[i] = 0; for (uint32_t i : list) act[i] = 1; }
+                    else for (size_t i = 0; i < np; ++i) if (act[i]) addB(i, i);
+                    if (std::chrono::steady_clock::now() - tPrev > std::chrono::milliseconds(100)) preview();
+                    if (g_quit) { fclose(f); printf("window closed, dump aborted\n"); return 3; }
+                    if (k + 1 < minB) continue;
+                    if (!adapt) break;
+                    // pixels above the noise target (and their 8-neighbours: the variance estimate itself is noisy) stay active until refSpp
+                    for (size_t i = 0; i < np; ++i) need[i] = act[i] && ns[i] < refSpp && pixErr(i) > g_refNoise;
+                    nActive = 0;
+                    for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+                        uint32_t a = 0; const size_t i = (size_t)y * W + x;
+                        if (ns[i] < refSpp)
+                            for (int dy = -1; dy <= 1 && !a; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+                                int xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+                                if (need[(size_t)yy * W + xx]) { a = 1; break; }
+                            }
+                        act[i] = a; nActive += a;
+                    }
                 }
-                for (size_t i = 0; i < acc.size(); ++i) rgb[i] = acc[i] / K;
+                size_t cap = 0; double fe = 0;
+                for (size_t i = 0; i < np; ++i) {
+                    for (int ch = 0; ch < 3; ++ch) rgb[i * 3 + ch] = (float)(s1[i * 3 + ch] / std::max(1, ns[i]));
+                    sppSum += ns[i]; sppMax = std::max(sppMax, ns[i]);
+                    if (adapt) { double e = pixErr(i); if (e > g_refNoise) { ++cap; fe = std::max(fe, e); } }
+                }
+                capSum += (double)cap / np; errMax = std::max(errMax, fe);
                 fwrite(rgb.data(), 4, rgb.size(), f);
+                ShowRefPreview(rgb);
             }
-            g_ovJit = false; g_clampMax = 60.f; fclose(f);
+            g_ovJit = false; g_maskOn = 0; g_clampMax = 60.f; g_noPresent = false; fclose(f);
+            {
+                const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - tRef).count();
+                const double avgSpp = sppSum / ((double)np * refFrames), capFrac = capSum / refFrames;
+                printf("  ref: avg %.0f spp, max %d, %.1f batches/frame, %.3f%% pixels capped above noise %.4f (worst %.4f), %.1f s\n", avgSpp, sppMax, (double)batchesTot / refFrames, capFrac * 100, g_refNoise, errMax, secs);
+                char mn[512]; sprintf_s(mn, "%s\\s%d_meta.txt", dir.c_str(), sq); FILE* mf = nullptr; fopen_s(&mf, mn, "a");
+                if (mf) { fprintf(mf, "refNoise %g\nrefSppAvg %.0f\nrefSppMax %d\nrefCapFrac %.6f\nrefSecs %.1f\n", g_refNoise, avgSpp, sppMax, capFrac, secs); fclose(mf); }
+            }
+            } // !g_dumpReuseRef
             // noisy 1-spp renders at each scale (raw path tracer outputs, no denoiser)
             for (float sc : scales) {
-                mode = 1; g_scaleOverride = sc; g_skipDn = !g_dumpDn; g_spp = 1; Configure();
+                mode = 1; g_scaleOverride = sc; g_skipDn = !g_dumpDn; g_spp = 1;
+                if (g_dumpDn && g_denoiser == 1) {  // DLSS-RR ignores the scale override: use the preset closest to the requested scale
+                    static const float ds[] = { 1.0f, 1.5f, 1.72f, 2.0f, 3.0f };
+                    mode = 0; for (int m = 1; m < 5; ++m) if (fabsf(ds[m] - sc) < fabsf(ds[mode] - sc)) mode = m;
+                }
+                Configure();
                 sprintf_s(name, "%s\\s%d_x%g.bin", dir.c_str(), sq, sc);
                 fopen_s(&f, name, "wb"); if (!f) { printf("Cannot write %s\n", name); return 2; } WriteHdr(f, frames, renderW, renderH, g_dispW, g_dispH);
                 FILE* fd = nullptr; if (g_dumpDn) { sprintf_s(name, "%s\\s%d_x%g_dn.bin", dir.c_str(), sq, sc); fopen_s(&fd, name, "wb"); }
@@ -1923,15 +2094,21 @@ int main(int argc, char** argv)
         else if (a == "--dump-frames" && i + 1 < argc) dumpFrames = atoi(argv[++i]);
         else if (a == "--ref-clamp" && i + 1 < argc) g_refClamp = (float)atof(argv[++i]);
         else if (a == "--dump-spp" && i + 1 < argc) dumpSpp = atoi(argv[++i]);
+        else if (a == "--ref-noise" && i + 1 < argc) g_refNoise = (float)atof(argv[++i]);
+        else if (a == "--ref-batch" && i + 1 < argc) g_refBatch = std::max(1, atoi(argv[++i]));
+        else if (a == "--ref-min-spp" && i + 1 < argc) g_refMinSpp = std::max(1, atoi(argv[++i]));
         else if (a == "--dump-scales" && i + 1 < argc) { std::string s = argv[++i]; size_t p = 0; while (p < s.size()) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); dumpScales.push_back((float)atof(s.substr(p, q - p).c_str())); p = q + 1; } }
         else if (a == "--dump-verify") g_dumpDn = true;
+        else if (a == "--dump-reuse-ref") g_dumpReuseRef = true;
         else if (a == "--ref-rng" && i + 1 < argc) g_refRng = (uint32_t)atoi(argv[++i]);
         else if (a == "--dump-pool") g_dumpPool = true;
         else if (a == "--dump-fast") g_dumpFast = true;
         else if (a == "--dump-focus") g_dumpFocus = true;
+        else if (a == "--dump-static") g_dumpStatic = true;
         else if (a == "--fp32") g_mma = false;
         else if (a == "--int8") g_int8 = true;
         else if (a == "--fp16") g_int8 = false;
+        else if (a == "--no-svgf-taa") g_svTaa = false;
         else if (a == "--dnfix" && i + 1 < argc) g_dnFix = (uint32_t)atoi(argv[++i]) & 3;
         else if (a == "--bench" && i + 1 < argc) g_bench = atoi(argv[++i]);
         else if (a == "--auto") {}
@@ -1947,7 +2124,7 @@ int main(int argc, char** argv)
         else if (a == "--assets" && i + 1 < argc) g_assets = argv[++i];
     }
     if (g_assets.empty()) { g_assets = ExeDir() + "..\\assets"; }
-    printf("Controls: WASD/QE move (Shift fast), hold RMB to look, P auto-camera, T = cycle denoiser (custom conv / transformer / transformer-SR / DLSS / SVGF+FSR1 / none = bilinear), 0 = off at full res, 1-5 = DLAA/Quality/Balanced/Perf/UltraPerf,\n          +/- exposure, G = cycle learned-denoiser history fix (4-tap/fast clip),\n          B bounces, F12 screenshot, Esc quit\n");
+    printf("Controls: WASD/QE move (Shift fast), hold RMB to look, P auto-camera, T = cycle denoiser (custom conv / transformer / transformer-SR / DLSS / SVGF+FSR1 / none = bilinear), 0 = off at full res, 1-5 = DLAA/Quality/Balanced/Perf/UltraPerf,\n          +/- exposure, G = cycle learned-denoiser history fix (4-tap/fast clip), Y = SVGF+FSR1 TAA on/off,\n          B bounces, F12 screenshot, Esc quit\n");
     try {
         HINSTANCE hi = GetModuleHandle(nullptr);
         WNDCLASSA wc = {}; wc.lpfnWndProc = WndProc; wc.hInstance = hi; wc.lpszClassName = "PTWnd"; wc.hCursor = LoadCursor(nullptr, IDC_ARROW); RegisterClassA(&wc);
@@ -1969,7 +2146,7 @@ int main(int argc, char** argv)
         else if (!app.scene.cornell) {
             app.preExp = app.MeasureExposure(); float best = app.g_lastLogAvg, bestE = app.preExp; Pose bp = app.scene.start;
             SRng r(99);
-            for (int k = 0; k < 12 && best < App::kDarkView; ++k) { // start view is unlit: try other spots
+            for (int k = 0; k < 12 && best < App::kDarkView && !g_authoredCam; ++k) { // start view is unlit: try other spots
                 XMFLOAT3 p; float y, pt; if (!app.placer.Spot(r, p, y, pt)) break;
                 app.SetPose({ p.x, p.y, p.z, y, pt }); float e = app.MeasureExposure();
                 if (app.g_lastLogAvg > best) { best = app.g_lastLogAvg; bestE = e; bp = { p.x, p.y, p.z, y, pt }; }
@@ -1998,7 +2175,7 @@ int main(int argc, char** argv)
             if (lastFrame) { if (!shot.empty()) app.SaveShot(shot); break; }
             double el = std::chrono::duration<double>(now - titleT).count();
             if (el > 0.5) {
-                char t[256]; sprintf_s(t, "PT | %s | %s %ux%u -> %ux%u | %.1f FPS (%.2f ms) | bounces %d | fix %u | T: toggle denoiser", (app.mode < 0 || app.noDn) ? "No denoiser (bilinear)" : app.useSvgf ? "SVGF + FSR1" : app.useTfSR ? "Transformer-SR (learned upscaling)" : app.useTf ? "Transformer denoiser" : app.useCustom ? "Custom learned denoiser" : "DLSS-RR", App::ModeName(app.mode), app.renderW, app.renderH, g_dispW, g_dispH, fcount / el, 1000.0 * el / fcount, app.bounces, g_dnFix);
+                char t[256]; sprintf_s(t, "PT | %s | %s %ux%u -> %ux%u | %.1f FPS (%.2f ms) | bounces %d | fix %u | T: toggle denoiser", (app.mode < 0 || app.noDn) ? "No denoiser (bilinear)" : app.useSvgf ? (g_svTaa ? "SVGF + FSR1 + TAA" : "SVGF + FSR1") : app.useTfSR ? "Transformer-SR (learned upscaling)" : app.useTf ? "Transformer denoiser" : app.useCustom ? "Custom learned denoiser" : "DLSS-RR", App::ModeName(app.mode), app.renderW, app.renderH, g_dispW, g_dispH, fcount / el, 1000.0 * el / fcount, app.bounces, g_dnFix);
                 SetWindowTextA(g_hwnd, t); fcount = 0; titleT = now;
             }
         }

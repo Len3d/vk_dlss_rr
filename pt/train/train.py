@@ -4,6 +4,8 @@ import torch
 import torch.nn.functional as F
 from denoiser import *
 
+
+import os
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PT = os.path.dirname(_HERE)
 p = argparse.ArgumentParser()
@@ -17,6 +19,7 @@ p.add_argument('--eval-every', type=int, default=1000)
 p.add_argument('--lr', type=float, default=2e-3)
 p.add_argument('--resume', action='store_true')
 p.add_argument('--eval-only', action='store_true')
+p.add_argument('--eval-dn', action='store_true', help='with --eval-only: score the renderer output s*_x*_dn.bin (e.g. DLSS-RR from --dump-verify --denoiser dlss) instead of the network')
 p.add_argument('--fq8', default=None, help='int8 calibration file: evaluate with fake-quantized int8 convs')
 p.add_argument('--rcas', type=float, default=None, help='eval: apply RCAS post-sharpening (sharpness in stops, 0 = strongest) to the output before metrics')
 p.add_argument('--tw', type=float, default=1.0, help='weight of temporal-coherence loss')
@@ -38,6 +41,12 @@ p.add_argument('--ms', action='store_true', help='overlapping randomly-offset mu
 p.add_argument('--narrow', action='store_true', help='tfsr: original 16-channel display-res head (v3-SR) instead of the wide 32-channel one')
 p.add_argument('--cold-p', type=float, default=None, help='probability of a cold-start window (history reset at the first frame)')
 p.add_argument('--cw', type=float, default=0.0, help='cold-start loss boost: frame t < 8 after a reset is weighted 1 + cw * (1 - t / 8)')
+p.add_argument('--data-long', default='', help='comma-separated long static-camera datasets (dump_static.py: one converged reference per sequence)')
+p.add_argument('--val-long', default='', help='long static-camera validation set (reports the low-frequency temporal wobble)')
+p.add_argument('--long-frac', type=float, default=0.0, help='fraction of batches drawn from the long static sequences (long no-grad warm-up, then a BPTT window)')
+p.add_argument('--long-t', type=int, default=32, help='BPTT window of the long static batches')
+p.add_argument('--lw', type=float, default=0.0, help='weight of the multi-lag (4 / 16 frames) low-frequency stability loss on static sequences')
+p.add_argument('--static-avg-ref', action='store_true', help='static sequences with per-frame references train against their temporal mean (sqrt(T) less reference noise)')
 args = p.parse_args()
 import denoiser; denoiser.FIX = args.fix; denoiser.LEGACY = args.legacy
 if args.out is None: args.out = {'conv': os.path.join(_PT, 'bin', 'denoiser.bin'), 'tf': os.path.join(_PT, 'bin', 'denoiser_tf.bin'), 'tfsr': os.path.join(_PT, 'bin', 'denoiser_tfsr.bin')}[args.arch]
@@ -59,8 +68,13 @@ def load_set(d):
             if os.path.normcase(os.path.abspath(sub)) != os.path.normcase(os.path.abspath(root)) and not os.path.exists(os.path.join(sub, 'done')): continue
             files.append(f)
     seqs = [Seq(f) for f in sorted(files)]
+    avg = {}
     for s in seqs:
-        s.static = float(np.abs(s.frame(min(6, s.frames - 1))[1][14:16]).mean()) < 1e-4
+        mvs = [float(np.abs(s.frame(f)[1][14:16]).mean()) for f in sorted({min(6, s.frames - 1), s.frames // 2, s.frames - 1})]
+        s.static = max(mvs) < 1e-4
+        if s.static and s.ref_frames > 1 and args.static_avg_ref:
+            if s.refpath not in avg: avg[s.refpath] = np.mean([s.ref(f) for f in range(s.ref_frames)], 0).astype(np.float32)
+            s.ref_fixed = avg[s.refpath]
     return seqs
 
 
@@ -70,6 +84,11 @@ fast = load_set(args.data_fast) if args.fast_frac > 0 and all(os.path.isdir(x) f
 val_fast = load_set(args.val_fast) if args.val_fast and all(os.path.isdir(x) for x in args.val_fast.split(',')) else []
 spec = [s for d in args.data_spec.split(',') if os.path.isdir(d) for s in load_set(d)] if args.spec_frac > 0 else []
 val_spec = load_set(args.val_spec) if os.path.isdir(args.val_spec) else []
+long_by_scale = {}
+for s in (load_set(args.data_long) if args.data_long else []):
+    long_by_scale.setdefault(round(s.scale, 2), []).append(s)
+val_long = [s for s in load_set(args.val_long) if round(s.scale, 2) in (1.5, 2.0)] if args.val_long else []
+print({k: len(v) for k, v in long_by_scale.items()}, 'long static train;', len(val_long), 'long static val')
 spec_by_scale = {}
 for s in spec:
     spec_by_scale.setdefault(round(s.scale, 2), []).append(s)
@@ -88,6 +107,13 @@ def metal_mask(cat, dw, dh):
 
 
 def make_batch():
+    if long_by_scale and random.random() < args.long_frac:
+        # long static view: converge the history for 16..(frames - T) frames without gradients, then train on a T-frame window
+        sc = random.choice(list(long_by_scale.keys()))
+        seqs = random.sample(long_by_scale[sc], 2); T = args.long_t
+        nfr = min(s.frames for s in seqs)
+        W = random.randint(16, nfr - T); s0 = 0
+        return _load(seqs, s0, T, W) + (False,)
     if spec_by_scale and random.random() < args.spec_frac:
         src = spec_by_scale
     else:
@@ -103,14 +129,18 @@ def make_batch():
         W = random.randint(args.warm // 2, args.warm) if args.warm else 0
         W = min(W, nfr - T)
         s0 = random.randint(0, nfr - T - W)
-    cats, jits, refs, st = [], [], [], []
+    return _load(seqs, s0, T, W) + (s0 == 0 and W == 0,)
+
+
+def _load(seqs, s0, T, W):
+    cats, jits, refs = [], [], []
     for t in range(T + W):
         c, j, r = [], [], []
         for s in seqs:
             jit, cat = s.frame(s0 + t)
             c.append(cat); j.append(jit); r.append(s.ref(s0 + t).transpose(2, 0, 1))
         cats.append(torch.from_numpy(np.stack(c))); jits.append(torch.from_numpy(np.stack(j))); refs.append(torch.from_numpy(np.stack(r)))
-    return cats, jits, refs, [s.static for s in seqs], seqs[0].dw, seqs[0].dh, W, s0 == 0 and W == 0
+    return cats, jits, refs, [s.static for s in seqs], seqs[0].dw, seqs[0].dh, W
 
 
 q = queue.Queue(maxsize=3)
@@ -190,13 +220,16 @@ def edge_ratio(a, b):
 def evaluate():
     net.eval()
     res = {}
-    for tag, s in [('val', s) for s in val] + [('fast', s) for s in val_fast] + [('spec', s) for s in val_spec]:
+    for tag, s in [('val', s) for s in val] + [('fast', s) for s in val_fast] + [('spec', s) for s in val_spec] + [('long', s) for s in val_long]:
         key = (tag, round(s.scale, 2))
-        st = init_state(1, s.dw, s.dh, dev, args.arch != 'conv'); ps_n = []; ps_m = []; outs = []; refs = []; tc = []; lf = []; gh = []; ge = []; er = []; ep = None; mse_m = [0.0, 0.0]
+        st = init_state(1, s.dw, s.dh, dev, args.arch != 'conv'); ps_n = []; ps_m = []; outs = []; refs = []; tc = []; lf = []; gh = []; ge = []; er = []; ep = None; mse_m = [0.0, 0.0]; tiles = []
+        dn = np.fromfile(s.path[:-4] + '_dn.bin', dtype=np.float16).reshape(s.frames, s.dh, s.dw, 4) if args.eval_dn else None
         for f in range(s.frames):
             jit, cat = s.frame(f)
             cat = torch.from_numpy(cat)[None].to(dev); jit = torch.from_numpy(jit)[None].to(dev)
             y, st, X = step_any(net, cat, jit, st, f == 0, s.dw, s.dh)
+            if dn is not None:
+                y = torch.log1p(torch.from_numpy(dn[f, ..., :3].astype(np.float32).transpose(2, 0, 1))[None].to(dev).clamp(min=0))
             ref = torch.from_numpy(s.ref(f).transpose(2, 0, 1))[None].to(dev)
             noisy = torch.expm1(X[:, 0:3])
             yl = torch.expm1(y) if args.rcas is None else rcas(torch.expm1(y), args.rcas)  # display output (sharpening never feeds the recurrence)
@@ -204,6 +237,7 @@ def evaluate():
             if f >= 8:
                 ps_n.append(-10 * math.log10(mse(noisy) + 1e-12)); ps_m.append(-10 * math.log10(mse(yl) + 1e-12))
             outs.append(tm(yl)); refs.append(tm(ref))
+            if f >= 64: tiles.append(F.avg_pool2d(outs[-1].mean(1, keepdim=True), 24).flatten())
             e = outs[-1] - refs[-1]
             if f >= 8:
                 gm = ghost_mask(X, ref); gh.append(((e.abs().mean(1, keepdim=True) * gm).sum() / gm.sum().clamp(min=1)).item())
@@ -213,13 +247,15 @@ def evaluate():
             ep = e
         flick = torch.stack([(outs[i] - outs[i - 1]).abs().mean() for i in range(16, s.frames)]).mean().item()
         rflick = torch.stack([(refs[i] - refs[i - 1]).abs().mean() for i in range(16, s.frames)]).mean().item()
-        r = res.setdefault(key, []); r.append((np.mean(ps_n), np.mean(ps_m), flick, rflick, s.static, np.mean(tc), np.mean(lf), np.mean(gh), np.mean(ge), np.mean(er), mse_m[0], mse_m[1]))
+        wob = torch.stack(tiles).std(0).mean().item() if len(tiles) > 8 else 0.0  # long static views: temporal std of 24x24-px tile means (slow LF wobble)
+        r = res.setdefault(key, []); r.append((np.mean(ps_n), np.mean(ps_m), flick, rflick, s.static, np.mean(tc), np.mean(lf), np.mean(gh), np.mean(ge), np.mean(er), mse_m[0], mse_m[1], wob))
     for k, v in sorted(res.items()):
         a = np.array(v, dtype=np.float64)
         st = a[a[:, 4] > 0]
         print(f'  {k[0]:4s} scale {k[1]}: PSNR noisy {a[:,0].mean():.2f} -> net {a[:,1].mean():.2f} dB | TCoh(8x8 LF temporal err) {a[:,5].mean()*1e3:.3f}e-3 | LF err {a[:,6].mean()*1e3:.3f}e-3 | ghost err {a[:,7].mean()*1e3:.2f}e-3 | grad err {a[:,8].mean()*1e3:.2f}e-3 | edge contrast {a[:,9].mean()*100:.1f}%' +
               (f' | metal PSNR {-10 * math.log10(a[:,10].sum() / a[:,11].sum() + 1e-12):.2f}' if a[:, 11].sum() > 0 else '') +
-              (f' | static flicker net {st[:,2].mean():.5f} (ref {st[:,3].mean():.5f})' if len(st) else ''))
+              (f' | static flicker net {st[:,2].mean():.5f} (ref {st[:,3].mean():.5f})' if len(st) else '') +
+              (f' | LF wobble {a[:,12].mean()*1e3:.3f}e-3' if k[0] == 'long' else ''))
     net.train()
 
 
@@ -241,7 +277,7 @@ for it in range(start, args.steps):
     cats, jits, refs, statics, dw, dh, W, cold = q.get()
     B = cats[0].shape[0]
     st = init_state(B, dw, dh, dev, args.arch != 'conv')
-    loss = 0; prev = None; eprev = None
+    loss = 0; prev = None; eprev = None; ehist = []
     for t in range(len(cats)):
         cat = cats[t].to(dev, non_blocking=True); jit = jits[t].to(dev); ref = refs[t].to(dev)
         if t < W:  # warm-up: converge the recurrent state without gradients, then train on the following window
@@ -270,6 +306,14 @@ for it in range(start, args.steps):
             em = F.max_pool2d((gm > 0.05).float(), 3, 1, 1)
             l = l + args.ew * (e.abs().mean(1, keepdim=True) * em).sum() / em.sum().clamp(min=1)
         l = l + coherence_loss(e, eprev); eprev = e
+        if args.lw > 0 and any(statics):
+            # slow low-frequency drift on static views: tile-pooled change over 4 and 16 frames (reference is constant, so this is pure output wobble)
+            sm = torch.tensor([1.0 if s else 0.0 for s in statics], device=dev).view(-1, 1, 1, 1)
+            for k in (4, 16):
+                if len(ehist) >= k:
+                    d = (e - ehist[-k]) * sm
+                    l = l + args.lw * (F.avg_pool2d(d, 16, 8).abs().mean() + F.avg_pool2d(d, 32, 16).abs().mean())
+            ehist.append(e)
         prev = y
         if cold and args.cw > 0 and t < 8:  # the first frames after a reset (no history) are the hardest: single-frame denoising
             l = l * (1 + args.cw * (1 - t / 8))

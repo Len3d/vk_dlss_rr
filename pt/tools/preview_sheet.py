@@ -8,7 +8,7 @@ root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); exe = os.pat
 tiles = []
 for s in args:
     bmp = os.path.join(root, "prev_" + s + ".bmp"); t0 = time.time()
-    r = subprocess.run([exe, "--scene", s, "--frames", "3", "--shot", bmp, "--mode", "2", "--denoiser", "none", "--spp", spp],
+    r = subprocess.run([exe, "--scene", s, "--frames", "3", "--shot", bmp, "--mode", "-1", "--denoiser", "none", "--spp", spp],
                        cwd=os.path.dirname(exe), capture_output=True, text=True, errors="replace")
     info = [l.strip() for l in r.stdout.splitlines() if "Scene '" in l]
     print(f"{s}: {time.time() - t0:.1f}s | {info[-1][:150] if info else r.stdout[-300:]}", flush=True)

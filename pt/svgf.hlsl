@@ -1,7 +1,10 @@
 // Spatiotemporal variance-guided filtering (Schied et al. 2017) at render resolution, followed by AMD FidelityFX Super Resolution 1
 // (EASU edge-adaptive upscale + RCAS sharpening) to display resolution. A classic, non-learned baseline for the denoiser comparison.
 //
-// Pipeline per frame:  SvTemporal -> SvVariance -> 5 x SvAtrous (first iteration feeds the history) -> SvModulate -> FsrEasu -> FsrRcas
+// Pipeline per frame:  SvTemporal -> SvVariance -> 5 x SvAtrous (first iteration feeds the history) -> SvModulate -> FsrEasu
+//                      [-> SvTaa] -> FsrRcas
+// With TAA on, the path tracer applies Halton sub-pixel jitter; EASU un-jitters its reconstruction and SvTaa accumulates the
+// jittered frames at display resolution (motion-vector reprojection, Catmull-Rom history, render-res YCoCg variance clipping).
 // Lighting is demodulated by (diffuse + specular) albedo so the filter does not blur texture detail. FSR1 runs in a reversible
 // Reinhard space (c / (1 + max(c))) because EASU / RCAS are designed for perceptual-range input; RCAS writes linear HDR back for Tonemap.
 
@@ -9,8 +12,9 @@ struct PC
 {
     uint renderW, renderH, dispW, dispH;
     uint reset, cur, stepSize, src;
-    uint writeHist, pad0; float alphaColor, alphaMoments;
+    uint writeHist, taaOn; float alphaColor, alphaMoments;
     float rcasSharp, phiColor, phiNormal, pad1;
+    float jitterX, jitterY, taaAlpha, pad2;   // render-pixel sub-sample offset of this frame (sample at px + 0.5 + jitter)
 };
 [[vk::push_constant]] PC pc;
 
@@ -29,6 +33,7 @@ struct PC
 [[vk::binding(12, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> gSvOut;        // render res, Reinhard-encoded remodulated color
 [[vk::binding(13, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> gEasuOut;      // display res, Reinhard-encoded
 [[vk::binding(14, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> gOut;          // display res, linear HDR (read by Tonemap)
+[[vk::binding(15, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> gTaa[2];       // display res, Reinhard-encoded TAA history (a = length)
 
 static const float kSky = 1e4;
 
@@ -235,7 +240,8 @@ void EasuTap(inout float3 aC, inout float aW, float2 off, float2 dir, float2 len
 void FsrEasu(uint3 tid : SV_DispatchThreadID)
 {
     if (tid.x >= pc.dispW || tid.y >= pc.dispH) return;
-    float2 pp = (float2(tid.xy) + 0.5) * float2(pc.renderW, pc.renderH) / float2(pc.dispW, pc.dispH) - 0.5;
+    // render pixel i holds the sample at i + 0.5 + jitter, so remove the jitter to reconstruct at the display pixel center
+    float2 pp = (float2(tid.xy) + 0.5) * float2(pc.renderW, pc.renderH) / float2(pc.dispW, pc.dispH) - 0.5 - float2(pc.jitterX, pc.jitterY);
     float2 fp = floor(pp); pp -= fp;
     int2 o = int2(fp);
     //     b c
@@ -282,7 +288,67 @@ void FsrEasu(uint3 tid : SV_DispatchThreadID)
     gEasuOut[tid.xy] = float4(clamp(aC / aW, mn, mx), 1);
 }
 
+// ------------------------------------------------------------------------------------------------ temporal anti-aliasing (display res)
+float3 ToYCoCg(float3 c) { return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25))); }
+float3 FromYCoCg(float3 c) { return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
+float3 TaaHist(int2 q) { return gTaa[1 - pc.cur][clamp(q, 0, int2(pc.dispW - 1, pc.dispH - 1))].rgb; }
+
+// 4x4 Catmull-Rom resampling of the previous TAA output at continuous pixel position pos (centers at +0.5); keeps the history sharp
+float3 TaaHistCR(float2 pos)
+{
+    float2 t = pos - 0.5, f0 = floor(t), f = t - f0;
+    float2 w[4] = { f * (-0.5 + f * (1 - 0.5 * f)), 1 + f * f * (-2.5 + 1.5 * f), f * (0.5 + f * (2 - 1.5 * f)), f * f * (-0.5 + 0.5 * f) };
+    float3 s = 0;
+    [unroll] for (int j = 0; j < 4; ++j) [unroll] for (int i = 0; i < 4; ++i) s += w[i].x * w[j].y * TaaHist(int2(f0) + int2(i - 1, j - 1));
+    return max(s, 0);
+}
+
+[numthreads(8, 8, 1)]
+void SvTaa(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= pc.dispW || tid.y >= pc.dispH) return;
+    int2 p = int2(tid.xy);
+    float2 rs = float2(pc.renderW, pc.renderH) / float2(pc.dispW, pc.dispH);
+    float3 cur = gEasuOut[p].rgb;
+
+    // render-res neighbourhood around the (jittered) sample nearest to this display pixel: closest-depth motion vector dilation
+    // and colour statistics for history clipping (the upscaled EASU image is too smooth to give a useful variance)
+    int2 rc = clamp(int2(floor((float2(p) + 0.5) * rs - float2(pc.jitterX, pc.jitterY))), 0, int2(pc.renderW - 1, pc.renderH - 1));
+    float zMin = 1e30; int2 rz = rc;
+    float3 m1 = 0, m2 = 0, mn = 1e9, mx = -1e9;
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
+    {
+        int2 q = clamp(rc + int2(x, y), 0, int2(pc.renderW - 1, pc.renderH - 1));
+        float z = gDepth[q]; if (z < zMin) { zMin = z; rz = q; }
+        float3 c = ToYCoCg(gSvOut[q].rgb); m1 += c; m2 += c * c; mn = min(mn, c); mx = max(mx, c);
+    }
+    float3 cy = ToYCoCg(cur);
+    m1 /= 9; m2 /= 9; mn = min(mn, cy); mx = max(mx, cy);
+    float3 sigma = sqrt(max(m2 - m1 * m1, 0));
+
+    float2 prevPos = float2(p) + 0.5 + gMotion[rz] / rs;      // motion is in render pixels (previous - current)
+    bool valid = pc.reset == 0 && all(prevPos >= 0) && prevPos.x <= pc.dispW && prevPos.y <= pc.dispH;
+    float len = 0; float3 res = cur;
+    if (valid)
+    {
+        float3 h = ToYCoCg(TaaHistCR(prevPos));
+        len = gTaa[1 - pc.cur][clamp(int2(prevPos), 0, int2(pc.dispW - 1, pc.dispH - 1))].a;
+        // variance clip (towards the box center) intersected with the min/max box
+        float3 lo = max(m1 - 1.25 * sigma, mn), hi = min(m1 + 1.25 * sigma, mx);
+        float3 ctr = 0.5 * (lo + hi), ext = max(0.5 * (hi - lo), 1e-5), d = h - ctr;
+        float k = max(max(abs(d.x) / ext.x, abs(d.y) / ext.y), abs(d.z) / ext.z);
+        if (k > 1) { h = ctr + d / k; len = min(len, 4); }    // clipped history: shorten it so the pixel re-converges quickly
+        float a = max(pc.taaAlpha, 1 / (len + 1));
+        // a large sub-pixel offset between the reprojected history and the pixel grid blurs it: favour the current frame a little
+        float2 fr = abs(frac(prevPos) - 0.5); a = lerp(a, max(a, 0.25), saturate(2 * max(fr.x, fr.y) - 0.5) * 0.5);
+        res = FromYCoCg(lerp(h, cy, a));
+    }
+    gTaa[pc.cur][p] = float4(clamp(res, 0, 0.999), min(len + 1, 32));
+}
+
 // ------------------------------------------------------------------------------------------------ FSR1 RCAS (robust contrast-adaptive sharpening)
+float3 RcasIn(int2 q) { return pc.taaOn != 0 ? gTaa[pc.cur][q].rgb : gEasuOut[q].rgb; }
+
 [numthreads(8, 8, 1)]
 void FsrRcas(uint3 tid : SV_DispatchThreadID)
 {
@@ -291,8 +357,8 @@ void FsrRcas(uint3 tid : SV_DispatchThreadID)
     //    b
     //  d e f
     //    h
-    float3 b = gEasuOut[clamp(p + int2(0, -1), 0, m)].rgb, d = gEasuOut[clamp(p + int2(-1, 0), 0, m)].rgb, e = gEasuOut[p].rgb;
-    float3 f = gEasuOut[clamp(p + int2(1, 0), 0, m)].rgb, h = gEasuOut[clamp(p + int2(0, 1), 0, m)].rgb;
+    float3 b = RcasIn(clamp(p + int2(0, -1), 0, m)), d = RcasIn(clamp(p + int2(-1, 0), 0, m)), e = RcasIn(p);
+    float3 f = RcasIn(clamp(p + int2(1, 0), 0, m)), h = RcasIn(clamp(p + int2(0, 1), 0, m));
     float3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
     // largest negative lobe that neither clips below 0 nor above 1 in any channel
     float3 hitMin = min(mn4, e) / (4.0 * mx4 + 1e-6);

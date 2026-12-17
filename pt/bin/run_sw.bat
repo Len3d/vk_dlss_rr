@@ -7,7 +7,7 @@ rem  Unpack the Mesa Windows build "x64" folder anywhere and either
 rem  pre-set VK_DRIVER_FILES or drop it at the default location
 rem  below (%USERPROFILE%\Tools\lavapipe).
 rem  Usage:
-rem    run_sw.bat                        default: scene proc:0, 960x540, interactive
+rem    run_sw.bat                        default: built-in cornell scene, 960x540, interactive
 rem    run_sw.bat --scene proc:3 --w 800 --h 450
 rem    run_sw.bat --frames 10 --shot out.bmp --denoiser tfsr
 rem  Note: this wrapper is only a fallback for hosts without ray tracing.
@@ -19,7 +19,9 @@ set "VK_ICD_FILENAMES=%VK_DRIVER_FILES%"
 cd /d "%~dp0"
 
 if "%~1"=="" (
-    PathTracer.exe --scene proc:0 --w 960 --h 540 --no-dlss --fp32
+    rem No arguments: use the same default scene as PathTracer.exe itself (cornell),
+    rem so a software-Vulkan host shows exactly what a ray-tracing host shows.
+    PathTracer.exe --w 960 --h 540 --no-dlss --fp32
     goto :eof
 )
 

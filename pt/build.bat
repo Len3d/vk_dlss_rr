@@ -13,7 +13,7 @@ call "%VCVARS%" >nul || exit /b 1
 set "DXC=%VULKAN_SDK%\Bin\dxc.exe"
 echo Using DXC: %DXC%
 "%DXC%" -nologo -spirv -fspv-target-env=vulkan1.2 -fspv-extension=SPV_KHR_ray_query -fspv-extension=SPV_EXT_descriptor_indexing -T cs_6_5 -E PT -O3 -Fo "%OUT%\PT.spv" "%ROOT%pt.hlsl" || exit /b 1
-for %%E in (SvTemporal SvVariance SvAtrous SvModulate FsrEasu FsrRcas) do (
+for %%E in (SvTemporal SvVariance SvAtrous SvModulate FsrEasu FsrRcas SvTaa) do (
   "%DXC%" -nologo -spirv -fspv-target-env=vulkan1.2 -T cs_6_5 -E %%E -O3 -Fo "%OUT%\%%E.spv" "%ROOT%svgf.hlsl" || exit /b 1
 )
 "%DXC%" -nologo -spirv -fspv-target-env=vulkan1.2 -fspv-extension=SPV_KHR_ray_query -fspv-extension=SPV_EXT_descriptor_indexing -T cs_6_5 -E Tonemap -O3 -Fo "%OUT%\Tonemap.spv" "%ROOT%pt.hlsl" || exit /b 1

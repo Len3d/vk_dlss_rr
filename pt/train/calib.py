@@ -1,3 +1,7 @@
+
+import os
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_PT = os.path.dirname(_HERE)
 """int8 calibration for the conv layers of the learned denoisers.
 
 python calib.py conv|tf ckpt out.bin [datadir]
@@ -6,9 +10,7 @@ real input-channel order = PyTorch concat order) to out.bin. The host folds clip
 network the same way the int8 tensor-core kernel computes (per-input-channel activation scale, per-output-channel weight scale).
 """
 import sys, glob, os, numpy as np, torch, torch.nn.functional as F
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_PT = os.path.dirname(_HERE)
-sys.path.insert(0, _HERE)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from denoiser import *
 
 Q = 127.0

@@ -27,9 +27,15 @@ namespace fs = std::filesystem;
 
 struct Vertex { float p[3]; float n[3]; float uv[2]; };
 // texture indices are -1 when unused; texMR: glTF layout (G = roughness, B = metalness)
-struct Mat { float base[3]; float metal; float emis[3]; float rough; float checker; int32_t texBase, texMR, texNrm; int32_t texEmis; uint32_t alphaMode; float alphaCutoff; float normalScale; };
-static_assert(sizeof(Vertex) == 32 && sizeof(Mat) == 64, "GPU layout");
-enum { kAlphaOpaque = 0, kAlphaMask = 1, kAlphaInvisible = 2 };
+// transmission > 0: dielectric (glass) lobe with index ior; sigma: interior absorption coefficient (1 / scene unit), flags bit 0: thin-walled
+// coat > 0: clear coat (ior 1.5) with roughness coatRough over the base BRDF
+struct Mat {
+    float base[3]; float metal; float emis[3]; float rough; float checker; int32_t texBase, texMR, texNrm; int32_t texEmis; uint32_t alphaMode; float alphaCutoff; float normalScale;
+    float transmission, ior, coat, coatRough; float sigma[3]; uint32_t flags;
+};
+static_assert(sizeof(Vertex) == 32 && sizeof(Mat) == 96, "GPU layout");
+enum { kAlphaOpaque = 0, kAlphaMask = 1, kAlphaInvisible = 2, kAlphaCoverage = 3 };  // coverage: constant opacity alphaCutoff, stochastic
+enum { kMatThin = 1 };
 enum TexKind { kTexBase, kTexMR, kTexNormal, kTexEmis };
 
 struct TexImage { uint32_t w = 0, h = 0; bool srgb = true; std::vector<std::vector<uint8_t>> mips; float avgLum = 1; bool cutout = false; };
@@ -136,7 +142,7 @@ static int AddTextureMem(SceneData& s, const std::string& key0, const uint8_t* d
     return FinishTexture(s, key, std::move(px), w, h, n, kind);
 }
 
-static Mat DefaultMat() { Mat m = {}; m.base[0] = m.base[1] = m.base[2] = 0.7f; m.rough = 0.7f; m.texBase = m.texMR = m.texNrm = m.texEmis = -1; m.alphaCutoff = 0.5f; m.normalScale = 1; return m; }
+static Mat DefaultMat() { Mat m = {}; m.base[0] = m.base[1] = m.base[2] = 0.7f; m.rough = 0.7f; m.texBase = m.texMR = m.texNrm = m.texEmis = -1; m.alphaCutoff = 0.5f; m.normalScale = 1; m.ior = 1.5f; return m; }
 
 // ---------------------------------------------------------------- built-in geometry helpers
 static void AddQuad(SceneData& s, XMFLOAT3 a, XMFLOAT3 b, XMFLOAT3 c, XMFLOAT3 d, XMFLOAT3 n, uint32_t m, float tile = 0) {
@@ -332,11 +338,21 @@ static bool LoadGltf(SceneData& s, const std::string& path, const XMMATRIX& M, f
             for (int c = 0; c < 3; ++c) m.emis[c] = gm->emissive_factor[c] * es * emisScale;
             m.texEmis = texOf(gm->emissive_texture, kTexEmis);
             if (gm->alpha_mode == cgltf_alpha_mode_mask) { m.alphaMode = kAlphaMask; m.alphaCutoff = gm->alpha_cutoff / std::max(factorA, 1e-3f); }
-            else if (gm->alpha_mode == cgltf_alpha_mode_blend) { if (m.texBase >= 0 && s.tex[m.texBase].cutout) { m.alphaMode = kAlphaMask; m.alphaCutoff = 0.5f / std::max(factorA, 1e-3f); } else if (factorA < 0.5f) m.alphaMode = kAlphaInvisible; }
-            if (gm->has_transmission && gm->transmission.transmission_factor > 0.5f) { for (int c = 0; c < 3; ++c) m.base[c] *= 0.05f; m.metal = 0; m.rough = std::min(m.rough, 0.1f); m.texBase = -1; }
+            else if (gm->alpha_mode == cgltf_alpha_mode_blend) { if (m.texBase >= 0 && s.tex[m.texBase].cutout) { m.alphaMode = kAlphaMask; m.alphaCutoff = 0.5f / std::max(factorA, 1e-3f); } else if (factorA < 0.02f) m.alphaMode = kAlphaInvisible; else if (factorA < 0.98f) { m.alphaMode = kAlphaCoverage; m.alphaCutoff = factorA; } }
+            if (gm->has_ior && gm->ior.ior > 1.0f) m.ior = gm->ior.ior;
+            if (gm->has_transmission && gm->transmission.transmission_factor > 0) {
+                m.transmission = std::min(gm->transmission.transmission_factor, 1.0f); m.metal = 0;
+                if (m.alphaMode == kAlphaInvisible || m.alphaMode == kAlphaCoverage) m.alphaMode = kAlphaOpaque;
+                // KHR_materials_volume: thickness 0 (or no extension) means thin-walled
+                if (gm->has_volume && gm->volume.thickness_factor > 0) {
+                    float d = gm->volume.attenuation_distance;
+                    if (d > 0 && d < 1e30f) for (int c = 0; c < 3; ++c) m.sigma[c] = -logf(std::clamp(gm->volume.attenuation_color[c], 1e-4f, 1.0f)) / d;
+                } else m.flags |= kMatThin;
+            }
+            if (gm->has_clearcoat && gm->clearcoat.clearcoat_factor > 0) { m.coat = std::min(gm->clearcoat.clearcoat_factor, 1.0f); m.coatRough = gm->clearcoat.clearcoat_roughness_factor; }
             if (m.alphaMode == kAlphaMask && (m.texBase < 0 || !s.tex[m.texBase].cutout)) m.alphaMode = kAlphaOpaque;
         }
-        m.rough = std::max(m.rough, 0.02f);
+        m.rough = std::max(m.rough, m.transmission > 0 ? 0.0f : 0.02f);
         uint32_t id = (uint32_t)s.mats.size(); s.mats.push_back(m); mmap[gm] = id; return id;
     };
     size_t tris0 = s.tm.size();
@@ -437,7 +453,7 @@ static void Finalize(SceneData& s) {
     for (size_t t = 0; t < nt; ++t) {
         const Mat& m = s.mats[s.tm[t]];
         if (m.alphaMode == kAlphaInvisible) continue;
-        (m.alphaMode == kAlphaMask && m.texBase >= 0 ? ms : op).push_back((uint32_t)t);
+        ((m.alphaMode == kAlphaMask && m.texBase >= 0) || m.alphaMode == kAlphaCoverage || m.transmission > 0 ? ms : op).push_back((uint32_t)t);
     }
     std::vector<uint32_t> ni, nm; ni.reserve((op.size() + ms.size()) * 3);
     for (auto* L : { &op, &ms }) for (uint32_t t : *L) { ni.push_back(s.i[3 * t]); ni.push_back(s.i[3 * t + 1]); ni.push_back(s.i[3 * t + 2]); nm.push_back(s.tm[t]); }
@@ -553,8 +569,79 @@ static XMFLOAT3 Fwd(float yaw, float pitch) { return { sinf(yaw) * cosf(pitch), 
 struct Placer {
     const SceneData* s = nullptr; const CpuBvh* bvh = nullptr; std::vector<uint32_t> walk; std::vector<float> wcdf;
     XMFLOAT3 fc = {}; float focusR = 0; // object-showcase scenes: cameras circle this sphere and look at it
+    bool hasAuth = false; Pose auth = {}; float authR = 0, authClr = 0.15f, authBack = 0.2f; int minHits = 18, minOff = 6; float minDR = 1.8f; mutable int lastHits = 0, lastOff = 0; mutable float lastDR = 0; XMFLOAT3 authT = {}; // converted scenes: most spots view the authored camera's subject
+    void SetAuthored(const Pose& a) {
+        hasAuth = true; auth = a;
+        float ext = std::max({ s->bmax.x - s->bmin.x, s->bmax.y - s->bmin.y, s->bmax.z - s->bmin.z });
+        authR = std::clamp(ext * 0.04f, 0.1f, 1.5f);
+        XMFLOAT3 f = Fwd(a.yaw, a.pitch); float t; if (!bvh->Ray({ a.x, a.y, a.z }, f, 1e4f, t)) t = 5.f;
+        authT = { a.x + f.x * t, a.y + f.y * t, a.z + f.z * t };
+        {   // subject: the nearest non-floor surface near the view centre (the forward ray often passes an off-centre object)
+            XMFLOAT3 rt = { cosf(a.yaw), 0, sinf(a.yaw) }, up = { rt.y * f.z - rt.z * f.y, rt.z * f.x - rt.x * f.z, rt.x * f.y - rt.y * f.x };
+            float best = 1e30f;
+            for (int j = 0; j < 5; ++j) for (int i = 0; i < 7; ++i) {
+                float sx = (i / 3.f - 1) * 0.35f, sy = (j / 2.f - 1) * 0.2f;
+                XMFLOAT3 d = { f.x + rt.x * sx + up.x * sy, f.y + rt.y * sx + up.y * sy, f.z + rt.z * sx + up.z * sy };
+                float l = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z); d = { d.x / l, d.y / l, d.z / l };
+                float th; uint32_t tri;
+                if (!bvh->Ray({ a.x, a.y, a.z }, d, 1e4f, th, nullptr, &tri) || fabsf(bvh->tn[tri].y) > 0.7f) continue;
+                float sc = th * (1 + 2 * sqrtf(sx * sx + sy * sy));
+                if (sc < best) { best = sc; authT = { a.x + d.x * th, a.y + d.y * th, a.z + d.z * th }; }
+            }
+        }
+        // required clearance: 0.15, but never more than the authored camera itself has
+        float mn = 1e30f;
+        for (int k = 0; k < 48; ++k) {
+            float z = 1 - 2 * (k + 0.5f) / 48, rr = sqrtf(std::max(0.f, 1 - z * z)), ph = k * 2.39996323f, th;
+            if (bvh->Ray({ a.x, a.y, a.z }, { rr * cosf(ph), z, rr * sinf(ph) }, 200.f, th)) mn = std::min(mn, th);
+        }
+        authClr = std::min({ 0.15f, authR, 0.7f * mn });
+        // backface tolerance: the authored camera may see some backfaces (single-sided walls, curtains): allow as many as it sees
+        int hb = 0, bb = 0;
+        for (int k = 0; k < 48; ++k) {
+            float z = 1 - 2 * (k + 0.5f) / 48, rr = sqrtf(std::max(0.f, 1 - z * z)), ph = k * 2.39996323f, th; bool bk = false;
+            if (bvh->Ray({ a.x, a.y, a.z }, { rr * cosf(ph), z, rr * sinf(ph) }, 200.f, th, &bk)) { ++hb; bb += bk; }
+        }
+        authBack = std::clamp(hb ? bb / (float)hb + 0.05f : 0.2f, 0.2f, 1.0f);
+        // object-on-void scenes: content thresholds no stricter than what the authored view itself achieves
+        minHits = 0; minOff = 0; minDR = 0; lastHits = lastOff = 0; lastDR = 0; ViewOk({ a.x, a.y, a.z }, a.yaw, a.pitch);
+        minDR = std::clamp(1 + (lastDR - 1) * 0.6f, 1.02f, 1.8f);
+        minHits = std::clamp(lastHits - 2, 3, 18); minOff = std::clamp(lastOff - 1, 1, 6);
+        printf("Placer: authored view hits %d off-plane %d depth ratio %.2f, clearance %.3f, backface tol %.2f\n", lastHits, lastOff, lastDR, authClr, authBack);
+    }
+    // frustum-content check: most of a 6x4 ray grid hits front faces, with some depth variation (not a blank wall or the sky)
+    bool ViewOk(XMFLOAT3 q, float yaw, float pitch) const {
+        XMFLOAT3 f = Fwd(yaw, pitch), rt = { cosf(yaw), 0, sinf(yaw) };
+        XMFLOAT3 up = { rt.y * f.z - rt.z * f.y, rt.z * f.x - rt.x * f.z, rt.x * f.y - rt.y * f.x };
+        int hits = 0; float tmn = 1e30f, tmx = 0; XMFLOAT3 ns[24];
+        for (int j = 0; j < 4; ++j) for (int i = 0; i < 6; ++i) {
+            float sx = ((i + 0.5f) / 6 * 2 - 1) * 0.7f, sy = ((j + 0.5f) / 4 * 2 - 1) * 0.4f;
+            XMFLOAT3 d = { f.x + rt.x * sx + up.x * sy, f.y + rt.y * sx + up.y * sy, f.z + rt.z * sx + up.z * sy };
+            float l = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z); d = { d.x / l, d.y / l, d.z / l };
+            float t; bool back = false; uint32_t tri;
+            if (bvh->Ray(q, d, 1e4f, t, &back, &tri)) { if (back && authBack < 0.4f) return false; ns[hits++] = bvh->tn[tri]; tmn = std::min(tmn, t); tmx = std::max(tmx, t); }
+        }
+        lastHits = hits; lastDR = hits ? tmx / tmn : 0;
+        if (hits < minHits || tmx <= minDR * tmn) return false;
+        // not dominated by one plane (empty floor, backdrop): at least 6 hits off the largest normal cluster
+        int dom = 0;
+        for (int a = 0; a < hits; ++a) { int c = 0; for (int b = 0; b < hits; ++b) c += fabsf(ns[a].x * ns[b].x + ns[a].y * ns[b].y + ns[a].z * ns[b].z) > 0.95f; dom = std::max(dom, c); }
+        lastOff = hits - dom;
+        return hits - dom >= minOff;
+    }
+    // candidate stays inside the scene bounds (inset) and, if from is given, is directly reachable from it (not through a wall)
+    bool Reach(XMFLOAT3 q, const XMFLOAT3* from = nullptr) const {
+        const float m = 0.02f; // fraction of each axis extent
+        // the authored camera may sit at (or beyond) the bounds: never reject moving back towards the interior from it
+        auto out = [&](float v, float lo, float hi, float a) { float e = m * (hi - lo); return v < std::min(lo + e, a) || v > std::max(hi - e, a); };
+        if (hasAuth ? (out(q.x, s->bmin.x, s->bmax.x, auth.x) || out(q.y, s->bmin.y, s->bmax.y, auth.y) || out(q.z, s->bmin.z, s->bmax.z, auth.z))
+                    : (out(q.x, s->bmin.x, s->bmax.x, q.x) || out(q.y, s->bmin.y, s->bmax.y, q.y) || out(q.z, s->bmin.z, s->bmax.z, q.z))) return false;
+        if (!from) return true;
+        float dx = q.x - from->x, dy = q.y - from->y, dz = q.z - from->z, l = sqrtf(dx * dx + dy * dy + dz * dz), t;
+        return l < 1e-4f || !bvh->Ray(*from, { dx / l, dy / l, dz / l }, l + 0.05f, t);
+    }
     void Init(const SceneData& sc, const CpuBvh& b) {
-        fc = sc.focus; focusR = sc.focusR;
+        fc = sc.focus; focusR = sc.focusR; hasAuth = false; minHits = 18; minOff = 6; minDR = 1.8f; authBack = 0.2f; authClr = 0.15f;
         s = &sc; bvh = &b; walk.clear(); wcdf.clear(); double acc = 0;
         for (size_t t = 0; t < b.tn.size(); ++t) {
             if (b.tn[t].y < 0.7f) continue;
@@ -565,7 +652,7 @@ struct Placer {
         for (auto& c : wcdf) c /= (float)acc;
     }
     // free-space test: minimum clearance, not inside closed geometry, and enough surrounding geometry (enclosure)
-    bool Free(XMFLOAT3 p, float clear, float* enclosed = nullptr) const {
+    bool Free(XMFLOAT3 p, float clear, float* enclosed = nullptr, float backFrac = 0.2f) const {
         int hits = 0, backs = 0; const int N = 48;
         for (int k = 0; k < N; ++k) {
             float z = 1 - 2 * (k + 0.5f) / N, r = sqrtf(std::max(0.f, 1 - z * z)), ph = k * 2.39996323f;
@@ -573,10 +660,45 @@ struct Placer {
             if (bvh->Ray(p, d, 200.f, t, &back)) { if (t < clear) return false; ++hits; backs += back; }
         }
         if (enclosed) *enclosed = hits / (float)N;
-        return backs <= hits / 5;
+        return backs <= hits * backFrac;
     }
     bool Spot(SRng& r, XMFLOAT3& p, float& yaw, float& pitch) const {
         float dx = s->bmax.x - s->bmin.x, dy = s->bmax.y - s->bmin.y, dz = s->bmax.z - s->bmin.z;
+        const float ua = hasAuth ? r.F() : 2.f;
+        if (ua < 0.55f) for (int tries = 0; tries < 300; ++tries) {
+            // circle the authored subject: rotate the authored camera about the vertical through it, change distance and height
+            float th = r.R(-1.1f, 1.1f) * (tries < 150 ? 1.f : 0.4f), ds = r.R(0.5f, 1.3f), el = r.R(-0.2f, 0.25f);
+            float ox = auth.x - authT.x, oz = auth.z - authT.z, c = cosf(th), sn = sinf(th);
+            float hx = (ox * c - oz * sn) * ds, hz = (ox * sn + oz * c) * ds, hd = sqrtf(hx * hx + hz * hz);
+            float hy = (auth.y - authT.y) * ds + hd * el;
+            XMFLOAT3 q = { authT.x + hx, authT.y + hy, authT.z + hz };
+            float ax = authT.x - q.x, ay = authT.y - q.y, az = authT.z - q.z, al = sqrtf(ax * ax + ay * ay + az * az), t;
+            if (al < 1e-3f || !Reach(q) || !Free(q, authClr, nullptr, authBack)) continue;
+            if (bvh->Ray(q, { ax / al, ay / al, az / al }, al * 0.9f, t)) continue; // subject must be visible
+            float j = al * 0.12f; ax += r.R(-j, j); ay += r.R(-j, j) * 0.5f; az += r.R(-j, j); al = sqrtf(ax * ax + ay * ay + az * az);
+            float y = atan2f(ax, -az), pt = std::clamp(asinf(ay / al), -1.2f, 1.2f);
+            if (!ViewOk(q, y, pt)) continue;
+            p = q; yaw = y; pitch = pt; return true;
+        }
+        if (ua < 1.0f) for (int tries = 0; tries < 400; ++tries) {
+            float sh = tries < 200 ? 1.0f : 0.3f;
+            // offsets point inwards on axes where the authored camera sits at/outside the scene bounds
+            auto off = [&](float a, float lo, float hi, float rr) {
+                float o = rr * r.R(-1, 1), m = 0.02f * (hi - lo);
+                if (a > hi - m) o = -fabsf(o); else if (a < lo + m) o = fabsf(o);
+                return a + o;
+            };
+            XMFLOAT3 q = { off(auth.x, s->bmin.x, s->bmax.x, authR * sh), off(auth.y, s->bmin.y, s->bmax.y, authR * sh * 0.5f), off(auth.z, s->bmin.z, s->bmax.z, authR * sh) };
+            if (tries == 399) q = { auth.x, auth.y, auth.z };
+            float y = auth.yaw + r.R(-0.6f, 0.6f) * sh, pt = std::clamp(auth.pitch + r.R(-0.25f, 0.25f) * sh, -1.2f, 1.2f);
+            if (tries < 399) {
+                XMFLOAT3 ap = { auth.x, auth.y, auth.z }, f = Fwd(y, pt);
+                float sx = authT.x - q.x, sy = authT.y - q.y, sz = authT.z - q.z, sl = sqrtf(sx * sx + sy * sy + sz * sz);
+                if (sl > 1e-3f && (f.x * sx + f.y * sy + f.z * sz) / sl < 0.92f) continue; // keep the subject in view
+                if (!Reach(q, &ap) || !Free(q, authClr, nullptr, authBack) || !ViewOk(q, y, pt)) continue;
+            }
+            p = q; yaw = y; pitch = pt; return true;
+        }
         if (focusR > 0) for (int tries = 0; tries < 2000; ++tries) {
             float th = r.R(0, 6.2831853f), dist = focusR * r.R(1.4f, 4.0f), el = r.R(-0.05f, 0.7f);
             XMFLOAT3 q = { fc.x + dist * cosf(el) * cosf(th), std::max(fc.y + dist * sinf(el), 0.25f), fc.z + dist * cosf(el) * sinf(th) };
@@ -606,6 +728,7 @@ struct Placer {
             if (bd < 1.2f) continue;
             p = q; yaw = by; pitch = bp; return true;
         }
+        if (hasAuth) { p = { auth.x, auth.y, auth.z }; yaw = auth.yaw; pitch = auth.pitch; return true; }
         p = { (s->bmin.x + s->bmax.x) * 0.5f, (s->bmin.y + s->bmax.y) * 0.5f, (s->bmin.z + s->bmax.z) * 0.5f }; yaw = 0; pitch = 0; return false;
     }
     // moves p by delta unless the segment (plus a safety margin) is blocked

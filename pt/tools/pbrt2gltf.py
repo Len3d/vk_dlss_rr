@@ -348,7 +348,9 @@ class PbrtConverter(tg.Converter):
         elif typ == "subsurface":
             r["base"] = self.spec(p, "reflectance", 0.8)
         elif typ == "coateddiffuse":
-            r["kind"] = "plastic"; r["base"] = self.spec(p, "reflectance", 0.5); r["rough"] = rough()
+            r["base"] = self.spec(p, "reflectance", 0.5)
+            r["coat"] = 1.0; r["coat_rough"] = rough()
+            if isinstance(r["coat_rough"], tuple): r["coat_rough"] = 0.1; self.warn.add("textured coat roughness")
         elif typ in ("conductor", "coatedconductor"):
             r["kind"] = "metal"; pre = "conductor." if typ == "coatedconductor" else ""
             if "reflectance" in p: r["base"] = self.spec(p, "reflectance", 1.0)
@@ -365,10 +367,18 @@ class PbrtConverter(tg.Converter):
                 if f0 is None: f0 = tg.f0_of(*tg.METALS["Cu"])
                 r["base"] = ("const", f0)
             r["rough"] = rough(pre + "roughness" if typ == "coatedconductor" else "roughness")
-            if typ == "coatedconductor":  # a smooth clear coat dominates the highlight
+            if typ == "coatedconductor":
                 ci = rough("interface.roughness")
-                if not isinstance(ci, tuple) and not isinstance(r["rough"], tuple): r["rough"] = min(r["rough"], max(ci, 0.15))
-        elif typ in ("dielectric", "thindielectric", "interface"):
+                r["coat"] = 1.0; r["coat_rough"] = 0.1 if isinstance(ci, tuple) else ci
+        elif typ in ("dielectric", "thindielectric"):
+            es = self.spec(p, "eta", 1.5, "float")
+            eta = float(es[1][0]) if es[0] == "const" else 1.5
+            if abs(eta - 1.0) < 1e-3: r["kind"] = "invisible"  # index-matched boundary (medium container)
+            else:
+                ro = rough() if typ == "dielectric" else 0.0
+                if isinstance(ro, tuple): ro = 0.3; self.warn.add("textured dielectric roughness")
+                r.update(kind="glass", base=("const", [1.0] * 3), rough=ro, ior=eta, thin=typ == "thindielectric")
+        elif typ == "interface":
             r["kind"] = "invisible"
         elif typ == "mix":
             names = p.get("materials", (None, []))[1]
@@ -396,9 +406,10 @@ class PbrtConverter(tg.Converter):
         f = self.flatten(mref)
         if alpha is not None: f["alpha"] = alpha
         if f["kind"] == "invisible" and emission is None: self.mat_index[key] = -1; return -1
-        a = f["alpha"]
+        a = f["alpha"]; cov = None
         if a is not None and a[0] == "const":
-            if a[1][0] < 0.5 and emission is None: self.mat_index[key] = -1; return -1
+            if a[1][0] < 0.02 and emission is None: self.mat_index[key] = -1; return -1
+            if a[1][0] < 0.98: cov = float(a[1][0])
             a = None
         m = {"name": mref[1] if mref and mref[0] == "named" else "inline", "pbrMetallicRoughness": {}, "doubleSided": True}
         pbr = m["pbrMetallicRoughness"]; bs = f["base"]
@@ -424,6 +435,7 @@ class PbrtConverter(tg.Converter):
             pbr["baseColorTexture"] = {"index": self.add_image(kt, make)}
             if a is not None: m["alphaMode"] = "MASK"; m["alphaCutoff"] = 0.5
         pbr["baseColorFactor"] = [float(min(max(c, 0.0), 1.0)) for c in factor] + [1.0]
+        if cov is not None: m["alphaMode"] = "BLEND"; pbr["baseColorFactor"][3] = cov
         pbr["metallicFactor"] = 1.0 if f["kind"] == "metal" else 0.0
         ro = f["rough"]
         if isinstance(ro, tuple):
@@ -435,6 +447,14 @@ class PbrtConverter(tg.Converter):
             pbr["roughnessFactor"] = 1.0
         else: pbr["roughnessFactor"] = float(min(max(ro, 0.0), 1.0))
         if f["kind"] == "plastic": pbr["roughnessFactor"] = max(pbr["roughnessFactor"], 0.03)
+        ext = m.setdefault("extensions", {})
+        if f["kind"] == "glass":
+            ext["KHR_materials_transmission"] = {"transmissionFactor": 1.0}
+            if abs(f["ior"] - 1.5) > 1e-4: ext["KHR_materials_ior"] = {"ior": f["ior"]}
+            if not f["thin"]: ext["KHR_materials_volume"] = {"thicknessFactor": 1.0}
+        if f.get("coat"):
+            ext["KHR_materials_clearcoat"] = {"clearcoatFactor": float(f["coat"]), "clearcoatRoughnessFactor": float(min(max(f["coat_rough"], 0.0), 1.0))}
+        if not ext: m.pop("extensions")
         if f["nmap"]:
             if os.path.exists(f["nmap"]):
                 m["normalTexture"] = {"index": self.add_image(("nrm", f["nmap"]), lambda p=f["nmap"]: self.load_img(p, "RGB"))}

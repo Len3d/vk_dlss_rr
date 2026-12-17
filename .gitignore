@@ -9,6 +9,10 @@ pt/bin/*.dll
 pt/bin_old/
 pt/bin_dev/
 
+# Byte-identical copies of the shipped Transformer-SR default export
+pt/bin/denoiser_tfsr_hq.bin
+pt/bin/denoiser_tfsr_wide_v1.bin
+
 # Runtime logs and ad-hoc screenshots
 pt/bin/*.log
 pt/bin/*.png

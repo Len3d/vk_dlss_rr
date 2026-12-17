@@ -37,8 +37,13 @@ vk_dlss_rr/
 | --- | --- |
 | `pt/bin/denoiser.bin` (322 KB) | convolutional U-Net denoiser, loaded at runtime |
 | `pt/bin/denoiser_tf.bin` (824 KB) | Transformer denoiser, loaded at runtime |
-| `pt/bin/denoiser_tfsr.bin` (1408 KB) | Transformer-SR, with the display-resolution narrow head |
+| `pt/bin/denoiser_tfsr.bin` (1484 KB) | Transformer-SR, with the display-resolution wide head |
 | `pt/train/ckpt.pt`, `ckpt_tf*.pt`, `ckpt_tfsr*.pt` | matching PyTorch checkpoints for further training or regression |
+
+Alternative exports that differ from the shipped defaults are tracked too:
+`denoiser_tfsr_st`, `_old`, `_prespec` and `denoiser_tf_v1`, `_v2`, `_v3`,
+`_v3acde_backup`. Copy one over `denoiser_tfsr.bin` / `denoiser_tf.bin` to try
+it. Byte-identical copies of the default export (`_hq`, `_wide_v1`) are ignored.
 
 The `.bin` files are inference weights exported by the training scripts and are
 read from the directory containing the executable at startup. The `.pt` files
@@ -46,19 +51,17 @@ are not used at runtime.
 
 ## Denoised vs. raw
 
-One frame of `bl_living_room`, identical camera and jitter sequence in both
-runs, 1 spp per frame, 1280x720 display output from a 66.7% render scale
-(Quality mode), 116 frames rendered with the last one captured.
+The same view rendered twice at 1 spp and shown at full display resolution: raw
+path-traced output on the left, Transformer-SR on the right (learned denoiser
+plus its display-resolution upscaling head, 1.4 MB of weights). Camera and
+viewpoint are identical, so the only difference is the network.
 
-- Top: Transformer-SR (learned denoise + upscale, 1.4 MB weights)
-- Middle: no denoiser (raw path-traced output, bilinear upscale)
-- Bottom: 2x zoom of the same region
+![Raw 1 spp vs. Transformer-SR](compare_tfsr_vs_raw.png)
 
-![Transformer-SR vs. no denoiser](compare_tfsr_vs_raw.png)
-
-High-frequency noise (grey-level RMS after removing a 2 px gaussian) drops from
-39.9 to 7.4, about 5.4x less fine-grained noise, while edges, the wallpaper
-pattern and the table silhouette stay intact.
+Grey-level RMS after removing a 2 px gaussian falls from 44.0 to 7.9, about 5.6x
+less high-frequency speckle, and the 8 px mid-frequency band drops from 52.5 to
+15.0. Edge silhouettes, the tile joints and the wood grain survive while the
+1 spp noise disappears.
 
 ## Requirements
 
@@ -162,8 +165,16 @@ cd pt\bin
 PathTracer.exe --scene proc:0 --w 480 --h 270 --frames 6 --shot proc.bmp --no-dlss --denoiser tfsr --fp32
 ```
 
-`pt/bin/run_sw.bat` wraps the above (defaults to `proc:0` at 960x540 and appends
-`--no-dlss --fp32`).
+`pt/bin/run_sw.bat` wraps the above (defaults to the built-in `cornell` scene at
+960x540 and appends `--no-dlss --fp32`). Without `--scene` the tracer falls back
+to `cornell`, a fully procedural box that needs no `assets/` files, so the same
+command shows the same scene on a software-Vulkan host and on a ray-tracing host.
+
+Procedural `proc:<seed>` scenes and any `assets/`-based scene name read textures,
+imported models and HDRIs from `pt/assets/` (`scenes/`, `glb/`, `obj/`, `hdri/`).
+That tree is not part of this repository; on a host without it those scenes
+degenerate into untextured geometry lit by nothing but emissive surfaces, and the
+generated layout will not match a host that does have the assets.
 
 For hardware ray tracing plus DLSS, build and run on a machine with an RTX GPU;
 an RTX 5070 desktop runs `build.bat` and `run_tests.bat` as-is.

@@ -28,13 +28,14 @@ class Seq:
         n = self.rw * self.rh
         self.n = n
         self.fsz = 8 + n * 36
-        self.mm = np.memmap(path, dtype=np.uint8, mode='r', offset=24)
         self.refpath = os.path.join(os.path.dirname(path), os.path.basename(path).split('_x')[0] + '_ref.bin')
-        self.rmm = np.memmap(self.refpath, dtype=np.float32, mode='r', offset=24,
-                             shape=(self.frames, self.dh, self.dw, 3))
+        self.ref_frames = int(np.fromfile(self.refpath, dtype=np.uint32, count=2)[1])  # 1 = static camera (--dump-static): one reference for all frames
+        self.ref_fixed = None  # optional shared reference (e.g. temporal mean of a static sequence's per-frame references)
 
+    # Explicit reads instead of np.memmap: on Windows, mapped pages of the ~110 GB dataset stay in the process
+    # working set and exhaust RAM; buffered reads go through the system file cache, which is trimmed under pressure.
     def frame(self, f):
-        raw = self.mm[f * self.fsz:(f + 1) * self.fsz]
+        raw = np.fromfile(self.path, dtype=np.uint8, count=self.fsz, offset=24 + f * self.fsz)
         n, rh, rw = self.n, self.rh, self.rw
         jit = raw[:8].view(np.float32).copy()
         o = 8
@@ -54,7 +55,10 @@ class Seq:
         return jit, cat
 
     def ref(self, f):
-        return np.array(self.rmm[f])
+        if self.ref_fixed is not None: return self.ref_fixed
+        f = min(f, self.ref_frames - 1)
+        n = self.dh * self.dw * 3
+        return np.fromfile(self.refpath, dtype=np.float32, count=n, offset=24 + f * n * 4).reshape(self.dh, self.dw, 3)
 
 
 def _gather(img, idx):

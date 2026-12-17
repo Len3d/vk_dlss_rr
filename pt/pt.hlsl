@@ -16,13 +16,14 @@
     uint numLights; uint envW; uint envH; uint envOn;
     float envCos; float envSin; float envScale; float preExposure;
     float pEnv; float pixelSpread; float texBias; uint skyFallback;     // pEnv: NEE probability of sampling the HDRI instead of a light triangle
+    uint maskOn; uint3 padM;                                            // maskOn: adaptive reference sampling, skip pixels with gActive == 0
 };
 
 [[vk::binding(1, 0)]] RaytracingAccelerationStructure gScene : register(t0);
 [[vk::binding(2, 0)]] ByteAddressBuffer gVerts   : register(t1); // pos.xyz, normal.xyz, uv (32 bytes)
 [[vk::binding(3, 0)]] ByteAddressBuffer gIdx     : register(t2);
 [[vk::binding(4, 0)]] ByteAddressBuffer gTriInfo : register(t3); // (material, light-selection pdf per unit area) per triangle
-[[vk::binding(5, 0)]] ByteAddressBuffer gMats    : register(t4); // 64 bytes per material
+[[vk::binding(5, 0)]] ByteAddressBuffer gMats    : register(t4); // 96 bytes per material (see Material)
 [[vk::binding(6, 0)]] Texture2D<float4> gColorIn : register(t5);
 [[vk::binding(7, 0)]] Texture2D<float4> gDlssOut : register(t6);
 
@@ -40,20 +41,27 @@
 [[vk::binding(18, 0)]] Texture2D<float4> gEnvTex;
 [[vk::binding(19, 0)]] SamplerState gSamp;
 [[vk::binding(20, 0)]] Texture2D<float4> gTex[];
+[[vk::binding(21, 0)]] ByteAddressBuffer gActive; // one uint per render pixel (adaptive reference sampling)
 
 static const float PI = 3.14159265359;
 
-struct Material { float3 base; float metal; float3 emission; float rough; float checker; int texBase, texMR, texNrm, texEmis; uint alphaMode; float alphaCutoff; float normalScale; };
+struct Material { float3 base; float metal; float3 emission; float rough; float checker; int texBase, texMR, texNrm, texEmis; uint alphaMode; float alphaCutoff; float normalScale;
+                  float transmission, ior, coat, coatRough; float3 sigma; uint flags; };
+static const uint MAT_STRIDE = 96;
+static const float PASS_ALPHA = 0.12;  // glass up to this GGX alpha casts transparent shadows (and is transparent for light MIS)
+static const float PSR_ALPHA = 0.012;  // glass up to this alpha is replaced in the guide buffers by the surface seen through it
 
 Material LoadMat(uint id)
 {
-    uint o = id * 64;
+    uint o = id * MAT_STRIDE;
     float4 a = asfloat(gMats.Load4(o)), b = asfloat(gMats.Load4(o + 16));
     uint4 c = gMats.Load4(o + 32), d = gMats.Load4(o + 48);
+    float4 e = asfloat(gMats.Load4(o + 64)); uint4 f = gMats.Load4(o + 80);
     Material m;
     m.base = a.xyz; m.metal = a.w; m.emission = b.xyz; m.rough = b.w; m.checker = asfloat(c.x);
     m.texBase = int(c.y); m.texMR = int(c.z); m.texNrm = int(c.w); m.texEmis = int(d.x);
     m.alphaMode = d.y; m.alphaCutoff = asfloat(d.z); m.normalScale = asfloat(d.w);
+    m.transmission = e.x; m.ior = e.y; m.coat = e.z; m.coatRough = e.w; m.sigma = asfloat(f.xyz); m.flags = f.w;
     return m;
 }
 
@@ -102,6 +110,19 @@ float3 Fresnel(float3 f0, float vh)
 {
     return f0 + (1 - f0) * pow(1 - vh, 5);
 }
+float SchlickF(float f0, float c) { return f0 + (1 - f0) * pow(1 - saturate(c), 5); }
+// unpolarised dielectric reflectance; eta = n_transmitted / n_incident
+float FrDielectric(float cosI, float eta)
+{
+    cosI = saturate(cosI);
+    float s2 = (1 - cosI * cosI) / (eta * eta);
+    if (s2 >= 1) return 1;
+    float cosT = sqrt(1 - s2);
+    float rs = (cosI - eta * cosT) / (cosI + eta * cosT), rp = (eta * cosI - cosT) / (eta * cosI + cosT);
+    return 0.5 * (rs * rs + rp * rp);
+}
+// reflectance of a thin slab (both interfaces, multiple internal reflections, no absorption)
+float FrThin(float cosI, float ior) { float r = FrDielectric(cosI, ior); return 2 * r / (1 + r); }
 
 // Karis' analytic environment BRDF approximation (specular albedo guide for DLSS-RR).
 float3 EnvBRDFApprox(float3 f0, float rough, float NoV)
@@ -140,13 +161,15 @@ float4 SampleTex(int ti, float2 uv, float lodNoRes)
     return SampleTexL(ti, uv, lodNoRes + 0.5 * log2(float(w * h)));
 }
 
-// alpha test for candidates on the non-opaque geometry
-bool AlphaPass(uint prim, float2 bc)
+// alpha test for candidates on the non-opaque geometry (alpha-masked, constant-coverage or transmissive materials).
+// Coverage materials (alphaMode 3) are kept with probability alphaCutoff, decided by a per-ray seed hashed with the primitive.
+bool AlphaPass(uint prim, float2 bc, uint seed)
 {
     uint mid = gTriInfo.Load(prim * 8);
-    uint4 c = gMats.Load4(mid * 64 + 32), d = gMats.Load4(mid * 64 + 48);
+    uint4 c = gMats.Load4(mid * MAT_STRIDE + 32), d = gMats.Load4(mid * MAT_STRIDE + 48);
+    if (d.y == 3) return (PcgHash(seed ^ (prim * 0x9E3779B9u)) >> 8) * (1.0 / 16777216.0) < asfloat(d.z);
     int texBase = int(c.y);
-    if (texBase < 0) return true;
+    if (texBase < 0 || d.y != 1) return true;
     uint3 idx = gIdx.Load3(prim * 12);
     float2 t0 = asfloat(gVerts.Load2(idx.x * 32 + 24)), t1 = asfloat(gVerts.Load2(idx.y * 32 + 24)), t2 = asfloat(gVerts.Load2(idx.z * 32 + 24));
     float2 uv = t0 * (1 - bc.x - bc.y) + t1 * bc.x + t2 * bc.y;
@@ -155,7 +178,7 @@ bool AlphaPass(uint prim, float2 bc)
 
 struct Hit { bool hit; float t; uint prim; float2 bc; };
 
-Hit TraceRay(float3 o, float3 d, float tmax)
+Hit TraceRay(float3 o, float3 d, float tmax, uint seed)
 {
     RayDesc ray;
     ray.Origin = o; ray.Direction = d; ray.TMin = 0.0; ray.TMax = tmax;
@@ -166,7 +189,7 @@ Hit TraceRay(float3 o, float3 d, float tmax)
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
             uint prim = q.CandidatePrimitiveIndex() + (q.CandidateGeometryIndex() == 1 ? nOpaque : 0);
-            if (AlphaPass(prim, q.CandidateTriangleBarycentrics())) q.CommitNonOpaqueTriangleHit();
+            if (AlphaPass(prim, q.CandidateTriangleBarycentrics(), seed)) q.CommitNonOpaqueTriangleHit();
         }
     }
     Hit h = (Hit)0;
@@ -178,21 +201,44 @@ Hit TraceRay(float3 o, float3 d, float tmax)
     return h;
 }
 
-bool Occluded(float3 o, float3 d, float tmax)
+// Shadow-ray transmittance. Smooth-ish glass is treated as a straight-through filter (Fresnel transmission and base tint per
+// interface, Beer absorption from the signed front/back hit distances, so candidate order does not matter); anything else blocks.
+float3 Transmittance(float3 o, float3 d, float tmax)
 {
     RayDesc ray;
     ray.Origin = o; ray.Direction = d; ray.TMin = 0.0; ray.TMax = tmax;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(gScene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFF, ray);
+    float3 T = 1, tau = 0;
+    bool dead = false;
     while (q.Proceed())
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
             uint prim = q.CandidatePrimitiveIndex() + (q.CandidateGeometryIndex() == 1 ? nOpaque : 0);
-            if (AlphaPass(prim, q.CandidateTriangleBarycentrics())) q.CommitNonOpaqueTriangleHit();
+            float2 bc = q.CandidateTriangleBarycentrics();
+            uint mid = gTriInfo.Load(prim * 8);
+            uint o4 = mid * MAT_STRIDE;
+            if (gMats.Load(o4 + 52) == 3) { T *= 1 - asfloat(gMats.Load(o4 + 56)); continue; }  // constant coverage: fractional
+            if (!AlphaPass(prim, bc, 0)) continue;
+            float4 g = asfloat(gMats.Load4(o4 + 64));
+            float rough = asfloat(gMats.Load(o4 + 28));
+            if (g.x <= 0 || rough * rough > PASS_ALPHA) { q.CommitNonOpaqueTriangleHit(); continue; }
+            float3 base = asfloat(gMats.Load3(o4));
+            uint4 sg = gMats.Load4(o4 + 80);
+            Tri t = LoadTri(prim);
+            float3 ng = normalize(cross(t.p1 - t.p0, t.p2 - t.p0));
+            if (dot(ng, t.n0 + t.n1 + t.n2) < 0) ng = -ng;
+            float cd = dot(ng, d);
+            bool front = cd < 0, thin = (sg.w & 1) != 0;
+            float F = thin ? FrThin(abs(cd), g.y) : FrDielectric(abs(cd), front ? g.y : 1 / g.y);
+            T *= g.x * base * (1 - F);
+            if (!thin) tau += (front ? -1.0 : 1.0) * q.CandidateTriangleRayT() * asfloat(sg.xyz);
+            if (max(T.r, max(T.g, T.b)) < 1e-4) { dead = true; q.Abort(); }
         }
     }
-    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    if (dead || q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) return 0;
+    return T * exp(-max(tau, 0));
 }
 
 // ---------------- environment ----------------
@@ -249,19 +295,23 @@ struct Surface
     float3 f0;
     float  alpha;
     float  pSpec;
+    float  coat, coatAlpha, pCoat;
 };
 
-Surface MakeSurface(float3 base, float metal, float rough)
+Surface MakeSurface(float3 base, float metal, float rough, float coat = 0, float coatRough = 0, float ior = 1.5)
 {
     Surface s;
+    float fd = (ior - 1) / (ior + 1); fd *= fd;
     s.diffuseColor = base * (1 - metal);
-    s.f0 = lerp(float3(0.04, 0.04, 0.04), base, metal);
+    s.f0 = lerp(float3(fd, fd, fd), base, metal);
     s.alpha = max(rough * rough, 0.002);
     s.pSpec = lerp(0.35, 1.0, metal);
+    s.coat = coat; s.coatAlpha = max(coatRough * coatRough, 0.002); s.pCoat = 0.25 * coat;
     return s;
 }
 
 // Evaluates BRDF * cos and the mixture pdf of sampling direction L.
+// Clear coat: f = coat * GGX(coatAlpha, F0 0.04) + (1 - coat Fc(NoV)) (1 - coat Fc(NoL)) * base BRDF
 void EvalBsdf(Surface s, float3 N, float3 V, float3 L, out float3 fCos, out float pdf)
 {
     float NoL = dot(N, L), NoV = dot(N, V);
@@ -277,22 +327,40 @@ void EvalBsdf(Surface s, float3 N, float3 V, float3 L, out float3 fCos, out floa
     fCos = spec + diff;
     float pdfSpec = D * NoH / (4 * VoH + 1e-6);
     pdf = (1 - s.pSpec) * NoL / PI + s.pSpec * pdfSpec;
+    if (s.coat > 0)
+    {
+        float Dc = D_GGX(NoH, s.coatAlpha);
+        float Gc = G1(NoL, s.coatAlpha) * G1(NoV, s.coatAlpha);
+        float atten = (1 - s.coat * SchlickF(0.04, NoV)) * (1 - s.coat * SchlickF(0.04, NoL));
+        fCos = fCos * atten + s.coat * Dc * Gc * SchlickF(0.04, VoH) / (4 * NoV);
+        pdf = (1 - s.pCoat) * pdf + s.pCoat * Dc * NoH / (4 * VoH + 1e-6);
+    }
+}
+
+float3 SampleGgxH(float3 N, float alpha, float u1, float u2)
+{
+    float3 T, B; Basis(N, T, B);
+    float a2 = alpha * alpha;
+    float cosT = sqrt((1 - u1) / (1 + (a2 - 1) * u1));
+    float sinT = sqrt(max(0, 1 - cosT * cosT));
+    float phi = 2 * PI * u2;
+    return T * (sinT * cos(phi)) + B * (sinT * sin(phi)) + N * cosT;
 }
 
 bool SampleBsdf(Surface s, float3 N, float3 V, inout Rng rng, out float3 L, out bool diffuseLobe)
 {
     float3 T, B; Basis(N, T, B);
     float u1 = Next(rng), u2 = Next(rng), u3 = Next(rng);
+    diffuseLobe = false;
+    if (u3 < s.pCoat)
+    {
+        L = reflect(-V, SampleGgxH(N, s.coatAlpha, u1, u2));
+        return dot(L, N) > 0;
+    }
+    u3 = (u3 - s.pCoat) / (1 - s.pCoat);
     diffuseLobe = u3 >= s.pSpec;
     if (!diffuseLobe)
-    {
-        float a2 = s.alpha * s.alpha;
-        float cosT = sqrt((1 - u1) / (1 + (a2 - 1) * u1));
-        float sinT = sqrt(max(0, 1 - cosT * cosT));
-        float phi = 2 * PI * u2;
-        float3 H = T * (sinT * cos(phi)) + B * (sinT * sin(phi)) + N * cosT;
-        L = reflect(-V, H);
-    }
+        L = reflect(-V, SampleGgxH(N, s.alpha, u1, u2));
     else
     {
         float r = sqrt(u1), phi = 2 * PI * u2;
@@ -313,7 +381,10 @@ struct SurfHit
     float3 emission;
     bool   pureEmitter; // black, untextured emitter: the path ends here
     float  pdfA;        // light-selection pdf per unit area (0: not in the light list)
+    float  transmission, ior, coat, coatRough; float3 sigma; bool thin;
 };
+
+bool IsGlass(SurfHit s, float maxAlpha) { return s.transmission >= 0.5 && s.rough * s.rough <= maxAlpha; }
 
 SurfHit Shade(Hit h, float3 d, float coneWidth)
 {
@@ -373,7 +444,45 @@ SurfHit Shade(Hit h, float3 d, float coneWidth)
     s.base = base; s.metal = saturate(metal); s.rough = clamp(rough, 0.0, 1.0);
     s.emission = s.front ? emis : 0;
     s.pureEmitter = any(m.emission > 0) && all(m.base == 0) && m.texBase < 0;
+    s.transmission = saturate(m.transmission); s.ior = m.ior > 1 ? m.ior : 1.5;
+    s.coat = saturate(m.coat); s.coatRough = saturate(m.coatRough); s.sigma = max(m.sigma, 0); s.thin = (m.flags & 1) != 0;
     return s;
+}
+
+// Samples the dielectric lobe (GGX microfacet reflection/refraction after Walter et al. 2007; exact delta lobes for very smooth
+// glass; thin-walled glass transmits along the mirrored reflection, i.e. straight through when smooth). wgt = f cos / pdf.
+bool SampleGlass(SurfHit s, float3 V, inout Rng rng, out float3 L, out float3 wgt, out bool refracted)
+{
+    float3 N = s.N;
+    float alpha = s.rough * s.rough;
+    bool smooth = alpha < 1e-4;
+    float u1 = Next(rng), u2 = Next(rng), u3 = Next(rng);
+    float3 H = smooth ? N : SampleGgxH(N, alpha, u1, u2);
+    float VoH = dot(V, H);
+    L = 0; wgt = 0; refracted = false;
+    if (VoH <= 0) return false;
+    float eta = s.thin ? s.ior : (s.front ? s.ior : 1 / s.ior);
+    float F = s.thin ? FrThin(VoH, s.ior) : FrDielectric(VoH, eta);
+    refracted = u3 >= F;
+    if (!refracted)
+    {
+        L = reflect(-V, H);
+        if (dot(L, N) <= 0 || dot(L, s.Ng) <= 0) return false;
+        wgt = 1;
+    }
+    else
+    {
+        if (s.thin) { float3 Lr = reflect(-V, H); L = Lr - 2 * dot(Lr, N) * N; }
+        else L = refract(-V, H, 1 / eta);
+        if (dot(L, N) >= 0 || dot(L, s.Ng) >= 0) return false;
+        wgt = s.base;
+    }
+    if (!smooth)
+    {
+        float NoV = max(dot(N, V), 1e-4), NoH = max(dot(N, H), 1e-4);
+        wgt *= VoH * G1(NoV, alpha) * G1(abs(dot(N, L)), alpha) / (NoV * NoH);
+    }
+    return true;
 }
 
 float2 ProjectToPixel(float4x4 vp, float3 P, uint2 dim)
@@ -383,15 +492,25 @@ float2 ProjectToPixel(float4x4 vp, float3 P, uint2 dim)
     return float2((ndc.x * 0.5 + 0.5) * dim.x, (0.5 - ndc.y * 0.5) * dim.y);
 }
 
-void WriteGuides(uint2 px, SurfHit s, float3 V, bool emitter)
+// tint: transmittance of the smooth glass in front of the surface (primary surface replacement), specAdd: that glass' reflectance
+void WriteGuides(uint2 px, SurfHit s, float3 V, bool emitter, float3 tint = 1, float specAdd = 0)
 {
-    if (emitter) { oDiffuse[px] = float4(0, 0, 0, 1); oSpecular[px] = float4(0, 0, 0, 1); oNormRgh[px] = float4(s.N, 1); }
+    if (emitter) { oDiffuse[px] = float4(0, 0, 0, 1); oSpecular[px] = float4(specAdd.xxx, 1); oNormRgh[px] = float4(s.N, 1); }
     else
     {
-        Surface su = MakeSurface(s.base, s.metal, s.rough);
-        oDiffuse[px] = float4(su.diffuseColor, 1);
-        oSpecular[px] = float4(EnvBRDFApprox(su.f0, s.rough, saturate(dot(s.N, V))), 1);
-        oNormRgh[px] = float4(s.N, s.rough);
+        Surface su = MakeSurface(s.base, s.metal, s.rough, s.coat, s.coatRough, s.ior);
+        float NoV = saturate(dot(s.N, V));
+        float3 spec = EnvBRDFApprox(su.f0, s.rough, NoV), diff = su.diffuseColor;
+        float rgh = s.rough;
+        if (s.coat > 0)
+        {
+            float fc = s.coat * EnvBRDFApprox(0.04, s.coatRough, NoV).x;
+            diff *= 1 - fc; spec = spec * (1 - fc) + fc;
+            if (s.coat >= 0.5) rgh = min(rgh, s.coatRough);
+        }
+        oDiffuse[px] = float4(saturate(diff * tint), 1);
+        oSpecular[px] = float4(saturate(spec * tint + specAdd), 1);
+        oNormRgh[px] = float4(s.N, rgh);
     }
     oDepth[px] = dot(s.P - camPos, camFwd); oExpZ[px] = mul(float4(s.P, 1), prevViewProj).w;
     float2 cur = ProjectToPixel(viewProj, s.P, uint2(renderW, renderH));
@@ -399,67 +518,134 @@ void WriteGuides(uint2 px, SurfHit s, float3 V, bool emitter)
     oMotion[px] = prv - cur;
 }
 
+void WriteSkyGuides(uint2 px, float3 dir, float3 tint = 1)
+{
+    oDiffuse[px] = float4(tint, 1);
+    oSpecular[px] = float4(0, 0, 0, 1);
+    oNormRgh[px] = float4(-dir, 1);
+    oDepth[px] = 1e5; oExpZ[px] = 1e5;
+    oMotion[px] = 0;
+}
+
+// Primary hit on smooth glass: follow the dominant refraction chain deterministically and write the guides (albedo tinted by
+// the glass transmittance, depth, motion) of the first non-glass surface, so denoisers see the content behind the glass.
+void WriteGuidesPsr(uint2 px, SurfHit s, float3 d, uint seed)
+{
+    float3 tint = 1; float specAdd = 0;
+    for (uint i = 0; i < 8; ++i)
+    {
+        if (!IsGlass(s, PSR_ALPHA)) break;
+        float cosI = saturate(dot(s.N, -d));
+        float eta = s.thin ? s.ior : (s.front ? s.ior : 1 / s.ior);
+        float F = s.thin ? FrThin(cosI, s.ior) : FrDielectric(cosI, eta);
+        if (i == 0) specAdd = F;
+        float3 nd = d;
+        if (!s.thin)
+        {
+            nd = refract(d, s.N, 1 / eta);
+            if (F >= 1 || dot(nd, nd) < 1e-6) nd = reflect(d, s.N); else tint *= s.base * (1 - F);
+        }
+        else tint *= s.base * (1 - F);
+        float eps = 2e-3 * max(1.0, length(s.P) * 1e-3);
+        float3 o = s.P + s.Ng * (dot(nd, s.Ng) < 0 ? -eps : eps);
+        Hit h = TraceRay(o, nd, 1e4, seed + i);
+        if (!h.hit) { WriteSkyGuides(px, nd, saturate(tint)); return; }
+        s = Shade(h, nd, 0);
+        if (s.transmission > 0 && !s.thin && !s.front) tint *= exp(-s.sigma * h.t);
+        d = nd;
+    }
+    WriteGuides(px, s, -d, s.pureEmitter, tint, specAdd);
+}
+
 [numthreads(8, 8, 1)]
 void PT(uint3 tid : SV_DispatchThreadID)
 {
     if (tid.x >= renderW || tid.y >= renderH) return;
-    uint2 px = tid.xy;
-    Rng rng; rng.s = PcgHash(px.x + PcgHash(px.y + PcgHash(frame * 9781u + 1u)));
+    uint2 px = tid.xy, opx = tid.xy;
+    // maskOn 1: skip pixels whose gActive entry is 0. maskOn 2 (tail of adaptive sampling): gActive is a work list, entry = packed pixel
+    // (y << 16 | x) or ~0; many threads replicate one pixel with independent RNG streams and write their mean to their own slot opx.
+    if (maskOn == 1 && gActive.Load((px.y * renderW + px.x) * 4) == 0) return;
+    if (maskOn == 2) { uint e = gActive.Load((px.y * renderW + px.x) * 4); if (e == 0xffffffffu) return; px = uint2(e & 0xffffu, e >> 16); }
+    Rng rng; rng.s = PcgHash(opx.x + PcgHash(opx.y + PcgHash(frame * 9781u + 1u)));
 
-    float2 uv = (float2(px) + 0.5 + jitter) / float2(renderW, renderH);
-    float2 ndc = float2(uv.x * 2 - 1, 1 - uv.y * 2);
     const float pTri = 1 - pEnv;
 
     float3 accum = 0;
     for (uint sIdx = 0; sIdx < spp; ++sIdx)
     {
+    // sample 0 uses the frame jitter (guide buffers are written for it); further samples box-filter the pixel (anti-aliasing)
+    float2 sub = (sIdx == 0 && maskOn != 2) ? jitter : float2(Next(rng), Next(rng)) - 0.5;
+    float2 uv = (float2(px) + 0.5 + sub) / float2(renderW, renderH);
+    float2 ndc = float2(uv.x * 2 - 1, 1 - uv.y * 2);
     float3 radiance = 0, thr = 1;
-    float lastPdf = 0;
+    float lastPdf = 0;      // solid-angle pdf of the last scattering event (0: delta / no MIS)
+    float3 misP = camPos;   // position of that event (emitters seen through smooth glass are MIS-weighted from here)
     float3 org = camPos, dir = normalize(camFwd + camRight * (ndc.x * tanHalfFov * aspect) + camUp * (ndc.y * tanHalfFov));
     float coneW = 0, coneSpread = pixelSpread;
+    uint bounce = 0;
 
-    for (uint bounce = 0; bounce <= maxBounces; ++bounce)
+    for (uint step = 0; step < maxBounces + 17; ++step)
     {
-        Hit h = TraceRay(org, dir, 1e4);
+        bool first = step == 0 && sIdx == 0;
+        Hit h = TraceRay(org, dir, 1e4, PcgHash(rng.s + step * 0x9E3779B9u));
         if (!h.hit)
         {
             float w = 1;
-            if (envOn && bounce > 0 && lastPdf > 0) { float pl = pEnv * EnvPdf(dir); w = lastPdf * lastPdf / (lastPdf * lastPdf + pl * pl); }
+            if (envOn && lastPdf > 0) { float pl = pEnv * EnvPdf(dir); w = lastPdf * lastPdf / (lastPdf * lastPdf + pl * pl); }
             radiance += thr * Background(dir) * w;
-            if (bounce == 0 && sIdx == 0)
-            {
-                oDiffuse[px] = float4(1, 1, 1, 1);
-                oSpecular[px] = float4(0, 0, 0, 1);
-                oNormRgh[px] = float4(-dir, 1);
-                oDepth[px] = 1e5; oExpZ[px] = 1e5;
-                oMotion[px] = 0;
-            }
+            if (first) WriteSkyGuides(px, dir);
             break;
         }
 
         float width = coneW + coneSpread * h.t;
         SurfHit s = Shade(h, dir, width);
         float3 V = -dir;
+        if (s.transmission > 0 && !s.thin && !s.front) thr *= exp(-s.sigma * h.t); // leaving an absorbing medium
 
         if (any(s.emission > 0))
         {
             float w = 1;
-            if (bounce > 0 && s.pdfA > 0 && lastPdf > 0)
+            if (s.pdfA > 0 && lastPdf > 0)
             {
-                float pl = pTri * s.pdfA * h.t * h.t / max(s.cosFront, 1e-6);
+                float3 dl = s.P - misP;
+                float pl = pTri * s.pdfA * dot(dl, dl) / max(s.cosFront, 1e-6);
                 w = lastPdf * lastPdf / (lastPdf * lastPdf + pl * pl);
             }
             radiance += thr * s.emission * w;
         }
         if (s.pureEmitter)
         {
-            if (bounce == 0 && sIdx == 0) WriteGuides(px, s, V, true);
+            if (first) WriteGuides(px, s, V, true);
             break;
         }
-        if (bounce == 0 && sIdx == 0) WriteGuides(px, s, V, false);
+        if (first) { if (IsGlass(s, PSR_ALPHA)) WriteGuidesPsr(px, s, dir, PcgHash(rng.s ^ 0x5bd1e995u)); else WriteGuides(px, s, V, false); }
 
-        Surface su = MakeSurface(s.base, s.metal, s.rough);
-        float3 Po = s.P + s.Ng * 2e-3 * max(1.0, length(s.P) * 1e-3);
+        float eps = 2e-3 * max(1.0, length(s.P) * 1e-3);
+        float3 Po = s.P + s.Ng * eps;
+
+        // dielectric lobe (chosen with probability = transmission): no light sampling at this vertex
+        if (s.transmission > 0 && (s.transmission >= 1 || Next(rng) < s.transmission))
+        {
+            float3 L, wgt; bool refr;
+            if (!SampleGlass(s, V, rng, L, wgt, refr)) break;
+            thr *= wgt;
+            coneW = width; coneSpread += 2 * s.rough * s.rough;
+            org = refr ? s.P - s.Ng * eps : Po; dir = L;
+            // transmission through smooth-ish glass is "transparent" for light MIS (shadow rays pass through it too):
+            // keep lastPdf / misP and do not count a bounce
+            if (refr && s.rough * s.rough <= PASS_ALPHA) continue;
+            lastPdf = 0; misP = s.P;
+            if (bounce >= 2)
+            {
+                float p = clamp(max(thr.r, max(thr.g, thr.b)), 0.1, 0.95);
+                if (Next(rng) > p) break;
+                thr /= p;
+            }
+            if (++bounce > maxBounces) break;
+            continue;
+        }
+
+        Surface su = MakeSurface(s.base, s.metal, s.rough, s.coat, s.coatRough, s.ior);
 
         // next-event estimation: one light triangle or one HDRI direction
         if (numLights > 0 || envOn)
@@ -468,12 +654,16 @@ void PT(uint3 tid : SV_DispatchThreadID)
             if (doEnv)
             {
                 float pdfE; float3 L = SampleEnv(Next(rng), Next(rng), pdfE);
-                if (pdfE > 0 && dot(s.N, L) > 0 && dot(s.Ng, L) > 0 && !Occluded(Po, L, 1e4))
+                if (pdfE > 0 && dot(s.N, L) > 0 && dot(s.Ng, L) > 0)
                 {
                     float3 fCos; float pb; EvalBsdf(su, s.N, V, L, fCos, pb);
-                    float pl = pEnv * pdfE;
-                    float w = pl * pl / (pl * pl + pb * pb);
-                    radiance += thr * fCos * EnvRadiance(L) / pl * w;
+                    float3 Tr = any(fCos > 0) ? Transmittance(Po, L, 1e4) : 0;
+                    if (any(Tr > 0))
+                    {
+                        float pl = pEnv * pdfE;
+                        float w = pl * pl / (pl * pl + pb * pb);
+                        radiance += thr * Tr * fCos * EnvRadiance(L) / pl * w;
+                    }
                 }
             }
             else
@@ -498,12 +688,16 @@ void PT(uint3 tid : SV_DispatchThreadID)
                     Material lm = LoadMat(li.x);
                     float3 Le = lm.emission;
                     if (lm.texEmis >= 0) Le *= SampleTexL(lm.texEmis, t.t0 * b0 + t.t1 * b1 + t.t2 * b2, 2).rgb;
-                    if (any(Le > 0) && !Occluded(Po, L, dist * (1 - 1e-3) - 2e-3))
+                    if (any(Le > 0))
                     {
                         float3 fCos; float pb; EvalBsdf(su, s.N, V, L, fCos, pb);
-                        float pl = pTri * asfloat(li.y) * dist2 / cosL;
-                        float w = pl * pl / (pl * pl + pb * pb);
-                        radiance += thr * fCos * Le / pl * w;
+                        float3 Tr = any(fCos > 0) ? Transmittance(Po, L, dist * (1 - 1e-3) - 2e-3) : 0;
+                        if (any(Tr > 0))
+                        {
+                            float pl = pTri * asfloat(li.y) * dist2 / cosL;
+                            float w = pl * pl / (pl * pl + pb * pb);
+                            radiance += thr * Tr * fCos * Le / pl * w;
+                        }
                     }
                 }
             }
@@ -516,7 +710,7 @@ void PT(uint3 tid : SV_DispatchThreadID)
         EvalBsdf(su, s.N, V, L, fCos, pdf);
         if (pdf < 1e-6) break;
         thr *= fCos / pdf;
-        lastPdf = pdf;
+        lastPdf = pdf; misP = s.P;
         coneW = width; coneSpread += diffuseLobe ? 0.5 : 2 * su.alpha;
 
         if (bounce >= 2)
@@ -526,6 +720,7 @@ void PT(uint3 tid : SV_DispatchThreadID)
             thr /= p;
         }
         org = Po; dir = L;
+        if (++bounce > maxBounces) break;
     }
 
     radiance *= preExposure;
@@ -534,7 +729,7 @@ void PT(uint3 tid : SV_DispatchThreadID)
     if (lm > clampMax) radiance *= clampMax / lm;
     accum += radiance;
     }
-    oColor[px] = float4(accum / spp, 1);
+    oColor[opx] = float4(accum / spp, 1);
 }
 
 float3 ACES(float3 x)

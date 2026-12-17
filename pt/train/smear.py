@@ -1,12 +1,14 @@
+
+import os
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_PT = os.path.dirname(_HERE)
 """Smearing analysis: conv vs transformer on validation sequences, bucketed by camera speed.
 For each model it reports error in moving pixels, error in freshly disoccluded pixels, and how much
 history the model keeps (blend alpha) in those pixels."""
-import os, sys, math, numpy as np, torch
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_PT = os.path.dirname(_HERE)
+import sys, math, numpy as np, torch
 sys.path.insert(0, _HERE)
 from denoiser import *
-import glob
+import glob, os
 
 # usage: python smear.py [valdir] [nameA=ckpt nameB=ckpt]   (name starting with 'conv' -> conv net, else transformer)
 dev = 'cuda'

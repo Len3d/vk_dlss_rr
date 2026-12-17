@@ -1,5 +1,9 @@
-import os, sys, numpy as np, torch
+import os
+import sys, numpy as np, torch
+
+import os
 _HERE = os.path.dirname(os.path.abspath(__file__))
+_PT = os.path.dirname(_HERE)
 sys.path.insert(0, _HERE)
 from denoiser import *
 arch = sys.argv[1]; d = sys.argv[2]; ck = sys.argv[3]
