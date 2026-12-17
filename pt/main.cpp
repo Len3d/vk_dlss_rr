@@ -49,6 +49,7 @@ static void CheckNgx(NVSDK_NGX_Result r, const char* what)
 }
 
 #include "scene.h"
+#include "bvh_compat.h"
 
 // ---------------------------------------------------------------- app state
 
@@ -140,12 +141,17 @@ public:
     VkFence fence = VK_NULL_HANDLE; VkCommandPool pool = VK_NULL_HANDLE; VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VkPipelineLayout pl = VK_NULL_HANDLE; VkPipeline psoPT = VK_NULL_HANDLE, psoTonemap = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE; VkDescriptorSet dset = VK_NULL_HANDLE;
-    Buf cb, vbuf, ibuf, tmbuf, matbuf, blasBuf, tlasBuf, readback, lightBuf, envDistBuf, activeBuf;
+    Buf cb, vbuf, ibuf, tmbuf, matbuf, blasBuf, tlasBuf, readback, lightBuf, envDistBuf, activeBuf, bvhNodeBuf, bvhIndexBuf;
     struct SceneTex { VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
     std::vector<SceneTex> sceneTex; SceneTex envTex; VkSampler samp = VK_NULL_HANDLE;
     float preExp = 1.0f;     // scene exposure normalization (radiance scale applied in the path tracer)
     CpuBvh bvh; Placer placer; float moveScale = 1.0f;
     static constexpr uint32_t kMaxSceneTex = 2048;
+    bool rayQueryHw = false;   // VK_KHR_ray_query + acceleration structures are usable
+    bool coopMatrixHw = false; // the exact cooperative-matrix shape used by the MMA kernels is usable
+    bool texUabSupported = false;
+    uint32_t maxTexNormal = 1;  // bindless textures that fit a classic descriptor layout on this device
+    uint32_t maxTexUab = 1;     // ...when descriptor-binding update-after-bind is available
     VkAccelerationStructureKHR blas = VK_NULL_HANDLE, tlas = VK_NULL_HANDLE;
     PFN_vkCreateAccelerationStructureKHR pfnCreateAS = nullptr; PFN_vkGetAccelerationStructureBuildSizesKHR pfnBuildSizes = nullptr;
     PFN_vkCmdBuildAccelerationStructuresKHR pfnBuildAS = nullptr; PFN_vkGetAccelerationStructureDeviceAddressKHR pfnASAddr = nullptr;
@@ -293,6 +299,21 @@ public:
 
     static bool HasExt(const std::vector<VkExtensionProperties>& v, const char* n) { for (auto& e : v) if (!strcmp(e.extensionName, n)) return true; return false; }
 
+    static bool RayFeaturesSupported(VkPhysicalDevice p) {
+        VkPhysicalDeviceRayQueryFeaturesKHR rq = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
+        VkPhysicalDeviceVulkan12Features v12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+        VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+        rq.rayQuery = VK_TRUE;
+        asf.accelerationStructure = VK_TRUE;
+        v12.bufferDeviceAddress = VK_TRUE;
+        asf.pNext = &rq;
+        v12.pNext = &asf;
+        f2.pNext = &v12;
+        vkGetPhysicalDeviceFeatures2(p, &f2);
+        return rq.rayQuery == VK_TRUE && asf.accelerationStructure == VK_TRUE && v12.bufferDeviceAddress == VK_TRUE;
+    }
+
     VkExtent2D swapExt = {};  // may be smaller than the display size when the OS clamps the window to the screen
     void CreateSwapchain() {
         VkSurfaceCapabilitiesKHR caps; Check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps), "surface caps");
@@ -328,18 +349,51 @@ public:
         ici.enabledLayerCount = (uint32_t)layers.size(); ici.ppEnabledLayerNames = layers.data();
         Check(vkCreateInstance(&ici, nullptr, &inst), "vkCreateInstance");
 
-        // Prefer a discrete GPU that supports ray queries.
+        // Prefer a discrete GPU with hardware ray query support, but still accept
+        // a compute-only device: pt.hlsl has a flat-BVH traversal fallback.
         vkEnumeratePhysicalDevices(inst, &n, nullptr); std::vector<VkPhysicalDevice> pds(n); vkEnumeratePhysicalDevices(inst, &n, pds.data());
-        int bestScore = -1; std::vector<VkExtensionProperties> bestExt;
+        int bestScore = -1; std::vector<VkExtensionProperties> bestExt; bool bestRay = false;
         for (auto p : pds) {
             uint32_t en = 0; vkEnumerateDeviceExtensionProperties(p, nullptr, &en, nullptr); std::vector<VkExtensionProperties> ex(en); vkEnumerateDeviceExtensionProperties(p, nullptr, &en, ex.data());
-            if (!HasExt(ex, VK_KHR_RAY_QUERY_EXTENSION_NAME) || !HasExt(ex, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) || !HasExt(ex, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) continue;
+            if (!HasExt(ex, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) continue;
             VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(p, &pr);
-            int s = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1; if (s > bestScore) { bestScore = s; pd = p; bestExt = ex; }
+            const bool ray = HasExt(ex, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+                             HasExt(ex, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+                             HasExt(ex, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+                             RayFeaturesSupported(p);
+            int s = (ray ? 10 : 0) + (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1);
+            if (s > bestScore) { bestScore = s; pd = p; bestExt = ex; bestRay = ray; }
         }
-        if (!pd) throw std::runtime_error("No Vulkan device with VK_KHR_ray_query + VK_KHR_acceleration_structure found");
-        VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(pd, &pr); printf("Adapter: %s (Vulkan %u.%u.%u)\n", pr.deviceName, VK_VERSION_MAJOR(pr.apiVersion), VK_VERSION_MINOR(pr.apiVersion), VK_VERSION_PATCH(pr.apiVersion));
+        if (!pd) throw std::runtime_error("No Vulkan 1.3 device with compute + swapchain support found");
+        rayQueryHw = bestRay;
+        VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(pd, &pr);
+        printf("Adapter: %s (Vulkan %u.%u.%u), ray path: %s\n", pr.deviceName, VK_VERSION_MAJOR(pr.apiVersion), VK_VERSION_MINOR(pr.apiVersion), VK_VERSION_PATCH(pr.apiVersion),
+               rayQueryHw ? "VK_KHR_ray_query" : "pure compute BVH fallback");
         vkGetPhysicalDeviceMemoryProperties(pd, &memProps);
+
+        VkPhysicalDeviceDescriptorIndexingFeatures diFeatures = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES };
+        VkPhysicalDeviceVulkan12Features supported12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+        supported12.pNext = &diFeatures;
+        VkPhysicalDeviceFeatures2 supported2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+        supported2.pNext = &supported12;
+        vkGetPhysicalDeviceFeatures2(pd, &supported2);
+        texUabSupported = diFeatures.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+                          diFeatures.descriptorBindingPartiallyBound == VK_TRUE;
+
+        VkPhysicalDeviceDescriptorIndexingProperties diProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES };
+        VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        props2.pNext = &diProps;
+        vkGetPhysicalDeviceProperties2(pd, &props2);
+        const VkPhysicalDeviceLimits& lim = pr.limits;
+        // The path-tracer set has roughly two dozen non-texture descriptors; reserve a conservative margin.
+        maxTexNormal = std::max(1u, std::min({ lim.maxPerStageDescriptorSampledImages - 4,
+                                              lim.maxDescriptorSetSampledImages - 4,
+                                              lim.maxPerStageResources - 32 }));
+        maxTexUab = std::max(1u, std::min({ diProps.maxPerStageDescriptorUpdateAfterBindSampledImages - 4,
+                                            diProps.maxDescriptorSetUpdateAfterBindSampledImages - 4,
+                                            diProps.maxPerStageUpdateAfterBindResources - 32 }));
+        printf("Descriptor texture capacity: %u classic, %u update-after-bind (%s)\n", maxTexNormal, maxTexUab,
+               texUabSupported ? "supported" : "unsupported");
 
         VkWin32SurfaceCreateInfoKHR sci = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR }; sci.hinstance = GetModuleHandle(nullptr); sci.hwnd = hwnd;
         Check(vkCreateWin32SurfaceKHR(inst, &sci, nullptr, &surf), "vkCreateWin32SurfaceKHR");
@@ -348,7 +402,12 @@ public:
         for (uint32_t i = 0; i < n; ++i) { VkBool32 ok = VK_FALSE; vkGetPhysicalDeviceSurfaceSupportKHR(pd, i, surf, &ok); if (ok && (qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) { qfam = i; break; } }
         if (qfam == UINT32_MAX) throw std::runtime_error("no graphics+compute+present queue family");
 
-        std::set<std::string> de = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME };
+        std::set<std::string> de = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+        if (rayQueryHw) {
+            de.insert(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+            de.insert(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+            de.insert(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        }
         for (auto& e : ngxDevExts) if (HasExt(bestExt, e.c_str())) de.insert(e); else printf("Device extension required by NGX is missing: %s\n", e.c_str());
         // tensor cores: need 16x16x16 fp16 x fp16 -> fp32 subgroup-scope cooperative matrices + fp16 arithmetic / 16-bit storage
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
@@ -372,19 +431,48 @@ public:
             mmaOk = shape && cmf.cooperativeMatrix && q12.shaderFloat16 && q11.storageBuffer16BitAccess && q12.vulkanMemoryModel && sp.subgroupSize == 32;
             mma8Ok = mma8Ok && mmaOk && q12.shaderInt8;
         }
+        coopMatrixHw = mmaOk;
         printf("Tensor-core fp16 denoiser kernels: %s\n", mmaOk ? (g_mma ? "enabled" : "supported, disabled by --fp32") : "not supported - using fp32 kernels");
         if (g_int8) printf("Tensor-core int8 conv kernels: %s\n", mma8Ok && g_mma ? "enabled" : "not supported");
         if (mmaOk) de.insert(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
         std::vector<const char*> dev_ext; for (auto& e : de) dev_ext.push_back(e.c_str());
 
-        VkPhysicalDeviceRayQueryFeaturesKHR rq = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR }; rq.rayQuery = VK_TRUE;
-        VkPhysicalDeviceAccelerationStructureFeaturesKHR asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR }; asf.accelerationStructure = VK_TRUE; asf.pNext = &rq;
-        VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES }; f12.bufferDeviceAddress = VK_TRUE; f12.pNext = &asf;
-        f12.runtimeDescriptorArray = VK_TRUE; f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE; f12.descriptorBindingPartiallyBound = VK_TRUE; // bindless scene textures
+        VkPhysicalDeviceRayQueryFeaturesKHR rq = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
         VkPhysicalDeviceVulkan11Features f11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+        VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmEn = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
-        if (mmaOk) { f12.shaderFloat16 = VK_TRUE; f12.shaderInt8 = mma8Ok ? VK_TRUE : VK_FALSE; f12.vulkanMemoryModel = VK_TRUE; f11.storageBuffer16BitAccess = VK_TRUE; cmEn.cooperativeMatrix = VK_TRUE; f11.pNext = &cmEn; asf.pNext = &f11; cmEn.pNext = &rq; }
-        VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 }; f2.features.shaderStorageImageExtendedFormats = VK_TRUE; f2.features.shaderInt64 = VK_FALSE; f2.pNext = &f12;
+
+        rq.rayQuery = rayQueryHw ? VK_TRUE : VK_FALSE;
+        asf.accelerationStructure = rayQueryHw ? VK_TRUE : VK_FALSE;
+        f12.bufferDeviceAddress = VK_TRUE;
+        f12.runtimeDescriptorArray = VK_TRUE;
+        f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        f12.descriptorBindingPartiallyBound = VK_TRUE; // bindless scene textures
+        f12.descriptorBindingSampledImageUpdateAfterBind = texUabSupported ? VK_TRUE : VK_FALSE;
+
+        void* featureNext = nullptr;
+        if (rayQueryHw) {
+            rq.pNext = featureNext;
+            asf.pNext = &rq;
+            featureNext = &asf;
+        }
+        if (mmaOk) {
+            f12.shaderFloat16 = VK_TRUE;
+            f12.shaderInt8 = mma8Ok ? VK_TRUE : VK_FALSE;
+            f12.vulkanMemoryModel = VK_TRUE;
+            f11.storageBuffer16BitAccess = VK_TRUE;
+            cmEn.cooperativeMatrix = VK_TRUE;
+            cmEn.pNext = featureNext;
+            f11.pNext = &cmEn;
+            featureNext = &f11;
+        }
+        f12.pNext = featureNext;
+
+        VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+        f2.features.shaderStorageImageExtendedFormats = VK_TRUE;
+        f2.features.shaderInt64 = VK_FALSE;
+        f2.pNext = &f12;
         float prio = 1; VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO }; qci.queueFamilyIndex = qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
         VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO }; dci.pNext = &f2; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci; dci.enabledExtensionCount = (uint32_t)dev_ext.size(); dci.ppEnabledExtensionNames = dev_ext.data();
         Check(vkCreateDevice(pd, &dci, nullptr, &dev), "vkCreateDevice");
@@ -409,18 +497,34 @@ public:
     }
 
     void InitPipelines(const std::string& dir) {
+        const uint32_t actualTexCount = (uint32_t)scene.tex.size();
+        const uint32_t texArrayCount = std::max(1u, actualTexCount);
+        const bool useTexUab = actualTexCount > maxTexNormal;
+        if (actualTexCount > kMaxSceneTex ||
+            (useTexUab && (!texUabSupported || actualTexCount > maxTexUab))) {
+            throw std::runtime_error("scene uses more textures than this Vulkan device can bind");
+        }
+        if (useTexUab)
+            printf("Using update-after-bind descriptors for %u scene textures (classic capacity %u).\n", actualTexCount, maxTexNormal);
+
         std::vector<VkDescriptorSetLayoutBinding> b;
         auto add = [&](uint32_t i, VkDescriptorType t) { VkDescriptorSetLayoutBinding x = {}; x.binding = i; x.descriptorType = t; x.descriptorCount = 1; x.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; b.push_back(x); };
-        add(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER); add(1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+        add(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        add(1, rayQueryHw ? VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
         for (uint32_t i = 2; i <= 5; ++i) add(i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
         for (uint32_t i = 6; i <= 7; ++i) add(i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
         for (uint32_t i = 8; i <= 15; ++i) add(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         add(16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); add(17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); add(18, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); add(19, VK_DESCRIPTOR_TYPE_SAMPLER);
         add(21, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        add(20, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); b.back().descriptorCount = kMaxSceneTex;
-        std::vector<VkDescriptorBindingFlags> bf(b.size(), 0); bf.back() = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+        add(22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); add(23, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        add(20, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); b.back().descriptorCount = texArrayCount;
+        std::vector<VkDescriptorBindingFlags> bf(b.size(), 0);
+        bf.back() = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                    (useTexUab ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0);
         VkDescriptorSetLayoutBindingFlagsCreateInfo bfi = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO }; bfi.bindingCount = (uint32_t)bf.size(); bfi.pBindingFlags = bf.data();
-        VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO }; li.bindingCount = (uint32_t)b.size(); li.pBindings = b.data(); li.pNext = &bfi;
+        VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+        li.flags = useTexUab ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0;
+        li.bindingCount = (uint32_t)b.size(); li.pBindings = b.data(); li.pNext = &bfi;
         Check(vkCreateDescriptorSetLayout(dev, &li, nullptr, &dsl), "descriptor set layout");
         VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }; pli.setLayoutCount = 1; pli.pSetLayouts = &dsl;
         Check(vkCreatePipelineLayout(dev, &pli, nullptr, &pl), "pipeline layout");
@@ -432,7 +536,8 @@ public:
             ci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, entry, nullptr };
             Check(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pso), file); vkDestroyShaderModule(dev, sm, nullptr);
         };
-        mk("PT.spv", "PT", psoPT); mk("Tonemap.spv", "Tonemap", psoTonemap);
+        mk(rayQueryHw ? "PT.spv" : "PT_sw.spv", "PT", psoPT);
+        mk(rayQueryHw ? "Tonemap.spv" : "Tonemap_sw.spv", "Tonemap", psoTonemap);
 
         // learned denoiser: own layout (pool, weights, 7 sampled guide images, output image) + push constants
         {
@@ -489,8 +594,10 @@ public:
                 Check(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &psoSv[k]), names[k]); vkDestroyShaderModule(dev, sm, nullptr);
             }
         }
-        VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 }, { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 },         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10 + kMaxSceneTex }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
-                VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO }; dpi.maxSets = 3; dpi.poolSizeCount = 6; dpi.pPoolSizes = ps;
+        VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 }, { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 },         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10 + texArrayCount }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
+                VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+                dpi.flags = useTexUab ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0;
+                dpi.maxSets = 3; dpi.poolSizeCount = 6; dpi.pPoolSizes = ps;
         Check(vkCreateDescriptorPool(dev, &dpi, nullptr, &dpool), "descriptor pool");
         VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO }; dai.descriptorPool = dpool; dai.descriptorSetCount = 1; dai.pSetLayouts = &dsl;
         Check(vkAllocateDescriptorSets(dev, &dai, &dset), "descriptor set");
@@ -613,8 +720,20 @@ public:
         const VkBufferUsageFlags sb = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         vbuf = UploadDL(scene.v, sb); ibuf = UploadDL(scene.i, sb); tmbuf = UploadDL(scene.triInfo, sb); matbuf = UploadDL(scene.mats, sb);
         lightBuf = UploadDL(scene.lights, sb); envDistBuf = UploadDL(scene.env.dist, sb);
+
+        ComputeBvhData cpuBvh = BuildComputeBvh(scene.v, scene.i);
+        const VkBufferUsageFlags bvhUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        bvhNodeBuf = UploadDL(cpuBvh.nodes, bvhUsage);
+        bvhIndexBuf = UploadDL(cpuBvh.primIndices, bvhUsage);
+        printf("Compute BVH: %u nodes, %u triangles (SAH build for %s)\n", (uint32_t)cpuBvh.nodes.size(), (uint32_t)cpuBvh.primIndices.size(),
+               rayQueryHw ? "descriptor fallback" : "Vulkan compute traversal");
         // textures (RGBA8 with mips) and the HDRI (RGBA16F)
-        if (scene.tex.size() > kMaxSceneTex) throw std::runtime_error("too many scene textures");
+        {
+            const uint32_t texCount = (uint32_t)scene.tex.size();
+            const bool needUab = texCount > maxTexNormal;
+            if (texCount > kMaxSceneTex || (needUab && (!texUabSupported || texCount > maxTexUab)))
+                throw std::runtime_error("too many scene textures for this Vulkan device");
+        }
         for (auto& t : scene.tex) {
             std::vector<const void*> m; for (auto& l : t.mips) m.push_back(l.data());
             sceneTex.push_back(MakeSampled(t.w, t.h, t.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM, m, 4));
@@ -634,6 +753,7 @@ public:
         printf("Scene '%s': %zu verts, %zu tris (%u alpha-tested), %zu materials, %zu textures (%.0f MB), %zu emissive tris, env %s\n", scene.name.c_str(), scene.v.size(), scene.i.size() / 3,
                (uint32_t)(scene.i.size() / 3) - scene.nOpaque, scene.mats.size(), scene.tex.size(), texBytes / 1048576.0, scene.lights.size(), scene.env.w ? fs::path(scene.env.path).filename().string().c_str() : "none");
 
+        if (rayQueryHw) {
         // BLAS: geometry 0 = opaque triangles, geometry 1 = alpha-tested triangles (any-hit via ray-query candidates)
         uint32_t nTri = (uint32_t)scene.i.size() / 3, nMask = nTri - scene.nOpaque;
         VkAccelerationStructureGeometryKHR geo[2] = {};
@@ -678,14 +798,24 @@ public:
         pfnBuildAS(cmd, 1, &tgi, &tpr);
         EndCmd();
         FreeBuf(scratch); FreeBuf(tscratch); FreeBuf(instBuf);
+        } else {
+            printf("Ray-tracing acceleration structures unavailable; using compute BVH traversal.\n");
+        }
     }
 
     void WriteDescriptors() {
         std::vector<VkWriteDescriptorSet> w; VkDescriptorBufferInfo bi[5] = {}; VkDescriptorImageInfo ii[10] = {};
+        VkDescriptorBufferInfo bvhDummyInfo = { bvhNodeBuf.b, 0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo bvhNodeInfo = { bvhNodeBuf.b, 0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo bvhIndexInfo = { bvhIndexBuf.b, 0, VK_WHOLE_SIZE };
         VkWriteDescriptorSetAccelerationStructureKHR asw = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR }; asw.accelerationStructureCount = 1; asw.pAccelerationStructures = &tlas;
         auto base = [&](uint32_t b, VkDescriptorType t) { VkWriteDescriptorSet x = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }; x.dstSet = dset; x.dstBinding = b; x.descriptorCount = 1; x.descriptorType = t; return x; };
         bi[0] = { cb.b, 0, sizeof(Params) }; { auto x = base(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER); x.pBufferInfo = &bi[0]; w.push_back(x); }
-        { auto x = base(1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR); x.pNext = &asw; w.push_back(x); }
+        if (rayQueryHw) {
+            auto x = base(1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR); x.pNext = &asw; w.push_back(x);
+        } else {
+            auto x = base(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); x.pBufferInfo = &bvhDummyInfo; w.push_back(x);
+        }
         Buf* sbufs[4] = { &vbuf, &ibuf, &tmbuf, &matbuf };
         for (int i = 0; i < 4; ++i) { bi[1 + i] = { sbufs[i]->b, 0, VK_WHOLE_SIZE }; auto x = base(2 + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); x.pBufferInfo = &bi[1 + i]; w.push_back(x); }
         Tex* sampled[2] = { &color, &dlssOut }; Tex* storage[8] = { &color, &diffuse, &specular, &normRgh, &depth, &motion, &ldr, &expZ };
@@ -699,6 +829,8 @@ public:
         }
         VkDescriptorBufferInfo biA = { activeBuf.b, 0, VK_WHOLE_SIZE };
         { auto x = base(21, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); x.pBufferInfo = &biA; w.push_back(x); }
+        { auto x = base(22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); x.pBufferInfo = &bvhNodeInfo; w.push_back(x); }
+        { auto x = base(23, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); x.pBufferInfo = &bvhIndexInfo; w.push_back(x); }
         VkDescriptorImageInfo envI = { VK_NULL_HANDLE, envTex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }, sampI = { samp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
         { auto x = base(18, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); x.pImageInfo = &envI; w.push_back(x); }
         { auto x = base(19, VK_DESCRIPTOR_TYPE_SAMPLER); x.pImageInfo = &sampI; w.push_back(x); }
@@ -2132,13 +2264,15 @@ int main(int argc, char** argv)
         g_hwnd = CreateWindowA("PTWnd",         "Path Tracer", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, hi, nullptr);
 
         App app; std::string dir = ExeDir();
-        app.InitVulkan(g_hwnd, debug, !noDlss); app.InitPipelines(dir); app.InitScene();
+        app.InitVulkan(g_hwnd, debug, !noDlss); app.InitScene(); app.InitPipelines(dir);
         app.mode = startMode;
         app.LoadDnWeights(dir + "denoiser.bin"); app.LoadDnTfWeights(dir + "denoiser_tf.bin"); app.LoadDnTfSRWeights(dir + "denoiser_tfsr.bin");
         if (g_denoiser == 5 && !app.dnSROk) { g_denoiser = app.dnTfOk ? 3 : 0; printf("denoiser_tfsr.bin not found - using the %s denoiser instead.\n", g_denoiser == 3 ? "transformer" : "conv U-Net"); }
-        if (!noDlss) {
+        if (!noDlss && app.rayQueryHw) {
             try { app.InitNGX(dir); }
             catch (std::exception& e) { printf("DLSS unavailable: %s\n", e.what()); }
+        } else if (!noDlss) {
+            printf("DLSS-RR skipped: Vulkan ray-query/acceleration-structure support is unavailable.\n");
         }
         app.captureAux = test || testStatic || !dumpDir.empty();
         app.Configure(); app.autoCam = autoCamStart;

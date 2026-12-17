@@ -1,9 +1,10 @@
 # vk_dlss_rr
 
-Vulkan path tracer (VK_KHR_ray_query) with self-trained neural denoisers. Three
-weight sets are supported: convolutional U-Net, Transformer, and Transformer-SR
-(native learned upscaling). NVIDIA DLSS-RR and SVGF+FSR1 are available as
-reference paths for comparison.
+Vulkan path tracer with a hardware `VK_KHR_ray_query` path and a pure-compute
+SAH BVH fallback for devices without ray-tracing extensions. Self-trained
+neural denoisers include a convolutional U-Net, Transformer, and
+Transformer-SR (native learned upscaling); NVIDIA DLSS-RR and SVGF+FSR1 are
+available as reference paths on supported hardware.
 
 This repository contains only the sources, shaders, model weights, and the parts
 of the DLSS SDK that are actually needed. It does **not** include the
@@ -68,8 +69,13 @@ less high-frequency speckle, and the 8 px mid-frequency band drops from 52.5 to
 - Visual Studio 2022 (Community or BuildTools, with the C++ workload)
 - Vulkan SDK (via the `VULKAN_SDK` environment variable; `build.bat` falls back
   to `C:\VulkanSDK\1.4.363.0` when it is unset)
-- Windows 10/11 and a Vulkan device exposing `VK_KHR_ray_query` and
-  `VK_KHR_acceleration_structure`
+- Windows 10/11 and a Vulkan 1.3 device with compute, swapchain and
+  `bufferDeviceAddress` support
+- `VK_KHR_ray_query` + `VK_KHR_acceleration_structure` are optional: when present
+  the hardware ray-tracing path and DLSS-RR can be used; otherwise the renderer
+  builds an uploadable SAH BVH and traverses it from compute shaders
+- `VK_KHR_cooperative_matrix` is optional: unsupported devices automatically use
+  the fp32/int8-free compute denoiser kernels
 - NVIDIA DLSS SDK 310.9.16, placed as `dlss/` next to `pt/` (see below)
 
 ## DLSS SDK
@@ -118,10 +124,11 @@ build.bat
 ```
 
 `build.bat` compiles `pt.hlsl` / `svgf.hlsl` / `dn.hlsl` to SPIR-V with `dxc`,
-compiles the five MMA variants of `dnmma.glsl` with `glslangValidator`, then
-builds `main.cpp` with `cl` and links against the DLSS SDK. Output goes to
-`pt/bin`. The vcvars path in the script now tries BuildTools first and falls
-back to the Community installation.
+including `PT_sw.spv` / `Tonemap_sw.spv` with `USE_SW_BVH=1` for devices without
+ray query. It also compiles the five MMA variants of `dnmma.glsl` with
+`glslangValidator`, then builds `main.cpp` with `cl` and links against the DLSS
+SDK. Output goes to `pt/bin`. The vcvars path in the script tries BuildTools
+first and falls back to the Community installation.
 
 ## Run
 
@@ -146,29 +153,34 @@ Common arguments:
 
 ## Hosts without hardware ray tracing
 
-A host that only has an integrated GPU provides no ray-tracing extension and no
-NVIDIA GPU. On such a host:
+A host with only an integrated GPU can run the application directly when it
+supports Vulkan 1.3 compute, even if it exposes neither
+`VK_KHR_ray_query`/`VK_KHR_acceleration_structure` nor
+`VK_KHR_cooperative_matrix`.
 
-- `PathTracer.exe` exits with
-  `No Vulkan device with VK_KHR_ray_query + VK_KHR_acceleration_structure found`
-  unless a software Vulkan driver is selected.
-- Mesa lavapipe (software Vulkan) runs the whole pipeline end to end, but only
-  through the fp32 fallback: Tensor Core int8/fp16 kernels and DLSS are
-  unavailable.
+At startup the renderer prints one of:
 
-Running on lavapipe (unpack the Mesa Windows build `x64` folder anywhere, for
-example `%USERPROFILE%\Tools\lavapipe`):
+- `ray path: VK_KHR_ray_query`
+- `ray path: pure compute BVH fallback`
+
+In the fallback path the CPU builds a flat SAH BVH (adapted from OSL
+`testrender/bvh.cpp`), uploads its node and index arrays, and `pt.hlsl` performs
+closest-hit and transparent-shadow traversal in ordinary compute dispatches.
+Tensor Core int8/fp16 kernels and DLSS-RR remain unavailable; the existing fp32
+learned denoisers, SVGF/FSR1, tonemapping and readback paths still run.
 
 ```bat
-set VK_DRIVER_FILES=%USERPROFILE%\Tools\lavapipe\lvp_icd.x86_64.json
 cd pt\bin
-PathTracer.exe --scene proc:0 --w 480 --h 270 --frames 6 --shot proc.bmp --no-dlss --denoiser tfsr --fp32
+PathTracer.exe --scene cornell --w 480 --h 270 --frames 6 --shot cornell.bmp --no-dlss --denoiser tfsr
 ```
 
-`pt/bin/run_sw.bat` wraps the above (defaults to the built-in `cornell` scene at
-960x540 and appends `--no-dlss --fp32`). Without `--scene` the tracer falls back
-to `cornell`, a fully procedural box that needs no `assets/` files, so the same
-command shows the same scene on a software-Vulkan host and on a ray-tracing host.
+`--fp32` is accepted for explicit control but is not required on a device
+without cooperative matrix support. Mesa lavapipe can also be selected with
+`VK_DRIVER_FILES`; it exercises the same compute fallback.
+
+`pt/bin/run_sw.bat` wraps the software-friendly defaults (the built-in `cornell`
+scene and `--no-dlss --fp32`). Without `--scene` the tracer falls back to
+`cornell`, a fully procedural box that needs no `assets/` files.
 
 Procedural `proc:<seed>` scenes and any `assets/`-based scene name read textures,
 imported models and HDRIs from `pt/assets/` (`scenes/`, `glb/`, `obj/`, `hdri/`).

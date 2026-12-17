@@ -19,7 +19,13 @@
     uint maskOn; uint3 padM;                                            // maskOn: adaptive reference sampling, skip pixels with gActive == 0
 };
 
+#if defined(USE_SW_BVH)
+// Binding 1 is a dummy storage buffer in the compute-only path. The actual
+// software acceleration structure is the flat BVH at bindings 22/23.
+[[vk::binding(1, 0)]] ByteAddressBuffer gAccelUnused : register(t0);
+#else
 [[vk::binding(1, 0)]] RaytracingAccelerationStructure gScene : register(t0);
+#endif
 [[vk::binding(2, 0)]] ByteAddressBuffer gVerts   : register(t1); // pos.xyz, normal.xyz, uv (32 bytes)
 [[vk::binding(3, 0)]] ByteAddressBuffer gIdx     : register(t2);
 [[vk::binding(4, 0)]] ByteAddressBuffer gTriInfo : register(t3); // (material, light-selection pdf per unit area) per triangle
@@ -42,6 +48,8 @@
 [[vk::binding(19, 0)]] SamplerState gSamp;
 [[vk::binding(20, 0)]] Texture2D<float4> gTex[];
 [[vk::binding(21, 0)]] ByteAddressBuffer gActive; // one uint per render pixel (adaptive reference sampling)
+[[vk::binding(22, 0)]] ByteAddressBuffer gBvhNodes; // 32-byte ComputeBvhNode records
+[[vk::binding(23, 0)]] ByteAddressBuffer gBvhTris;  // triangle-index permutation for BVH leaves
 
 static const float PI = 3.14159265359;
 
@@ -178,8 +186,182 @@ bool AlphaPass(uint prim, float2 bc, uint seed)
 
 struct Hit { bool hit; float t; uint prim; float2 bc; };
 
+#if defined(USE_SW_BVH)
+struct SwBvhNode { float3 bmin; float3 bmax; uint child; uint primCount; };
+
+SwBvhNode SwLoadNode(uint index)
+{
+    const uint off = index * 32;
+    const float4 a = asfloat(gBvhNodes.Load4(off));
+    const float4 b = asfloat(gBvhNodes.Load4(off + 16));
+    SwBvhNode n;
+    n.bmin = a.xyz;
+    n.bmax = float3(a.w, b.x, b.y);
+    n.child = asuint(b.z);
+    n.primCount = asuint(b.w);
+    return n;
+}
+
+// Watertight ray/triangle intersection (JCGT 2013), matching the traversal in
+// Open Shading Language's testrender/bvh.cpp. Returned u/v are barycentric
+// weights of the second and third triangle vertices.
+bool SwTriangleHit(uint prim, float3 org, float3 dir, float tMin, float tMax,
+                   out float outT, out float outU, out float outV)
+{
+    outT = outU = outV = 0.0f;
+    Tri tri = LoadTri(prim);
+    const float3 A = tri.p0 - org;
+    const float3 B = tri.p1 - org;
+    const float3 C = tri.p2 - org;
+
+    int kz = 0;
+    if (abs(dir.y) > abs(dir[kz])) kz = 1;
+    if (abs(dir.z) > abs(dir[kz])) kz = 2;
+    const int kx = kz == 2 ? 0 : kz + 1;
+    const int ky = kx == 2 ? 0 : kx + 1;
+    const float3 shear = float3(dir[kx] / dir[kz], dir[ky] / dir[kz], 1.0f / dir[kz]);
+
+    const float Ax = A[kx] - shear.x * A[kz];
+    const float Ay = A[ky] - shear.y * A[kz];
+    const float Bx = B[kx] - shear.x * B[kz];
+    const float By = B[ky] - shear.y * B[kz];
+    const float Cx = C[kx] - shear.x * C[kz];
+    const float Cy = C[ky] - shear.y * C[kz];
+
+    const float U = Cx * By - Cy * Bx;
+    const float V = Ax * Cy - Ay * Cx;
+    const float W = Bx * Ay - By * Ax;
+    if ((U < 0 || V < 0 || W < 0) && (U > 0 || V > 0 || W > 0)) return false;
+
+    const float det = U + V + W;
+    if (det == 0) return false;
+
+    const float T = shear.z * (U * A[kz] + V * B[kz] + W * C[kz]);
+    const uint signMask = asuint(det) & 0x80000000u;
+    const float signedT = asfloat(asuint(T) ^ signMask);
+    const float signedDet = asfloat(asuint(det) ^ signMask);
+    if (signedT < tMin * signedDet || signedT > tMax * signedDet) return false;
+
+    const float rcpDet = 1.0f / det;
+    outT = T * rcpDet;
+    outU = V * rcpDet;
+    outV = W * rcpDet;
+    return true;
+}
+
+bool SwBoxHit(SwBvhNode n, float3 org, float3 invDir, float tMin, float tMax, out float nearT)
+{
+    float t0 = tMin;
+    float t1 = tMax;
+    [unroll] for (int a = 0; a < 3; ++a) {
+        const float ta = (n.bmin[a] - org[a]) * invDir[a];
+        const float tb = (n.bmax[a] - org[a]) * invDir[a];
+        t0 = max(t0, min(ta, tb));
+        t1 = min(t1, max(ta, tb));
+    }
+    nearT = t0;
+    return t0 <= t1 && t1 >= tMin;
+}
+
+// Deterministic alpha-cutout rejection for shadow rays. Coverage materials are
+// intentionally returned as hits so Transmittance can accumulate fractional
+// opacity; stochastic camera visibility uses AlphaPass() instead.
+bool SwShadowCutoutRejected(uint prim, float2 bc)
+{
+    const uint mid = gTriInfo.Load(prim * 8);
+    const uint4 c = gMats.Load4(mid * MAT_STRIDE + 32);
+    const uint4 d = gMats.Load4(mid * MAT_STRIDE + 48);
+    if (d.y != 1 || int(c.y) < 0) return false;
+
+    const uint3 idx = gIdx.Load3(prim * 12);
+    const float2 t0 = asfloat(gVerts.Load2(idx.x * 32 + 24));
+    const float2 t1 = asfloat(gVerts.Load2(idx.y * 32 + 24));
+    const float2 t2 = asfloat(gVerts.Load2(idx.z * 32 + 24));
+    const float2 uv = t0 * (1 - bc.x - bc.y) + t1 * bc.x + t2 * bc.y;
+    return SampleTexL(int(c.y), uv, 0).a < asfloat(d.z);
+}
+
+bool SwClosestHit(float3 org, float3 dir, float tMin, float tMax, uint seed,
+                  bool cameraAlpha, out float hitT, out float hitU, out float hitV, out uint hitPrim)
+{
+    float3 invDir;
+    invDir.x = abs(dir.x) > 1e-20f ? 1.0f / dir.x : (dir.x >= 0 ? 1e30f : -1e30f);
+    invDir.y = abs(dir.y) > 1e-20f ? 1.0f / dir.y : (dir.y >= 0 ? 1e30f : -1e30f);
+    invDir.z = abs(dir.z) > 1e-20f ? 1.0f / dir.z : (dir.z >= 0 ? 1e30f : -1e30f);
+
+    uint stack[96];
+    int sp = 0;
+    stack[sp++] = 0;
+
+    float bestT = tMax;
+    bool found = false;
+    hitT = tMax;
+    hitU = hitV = 0;
+    hitPrim = ~0u;
+
+    while (sp > 0) {
+        const SwBvhNode node = SwLoadNode(stack[--sp]);
+        float boxNear;
+        if (!SwBoxHit(node, org, invDir, tMin, bestT, boxNear)) continue;
+
+        if (node.primCount != 0) {
+            for (uint k = 0; k < node.primCount; ++k) {
+                const uint prim = gBvhTris.Load((node.child + k) * 4);
+                float t, u, v;
+                if (!SwTriangleHit(prim, org, dir, tMin, bestT, t, u, v)) continue;
+                if (prim >= nOpaque) {
+                    if (cameraAlpha) {
+                        if (!AlphaPass(prim, float2(u, v), seed)) continue;
+                    } else if (SwShadowCutoutRejected(prim, float2(u, v))) {
+                        continue;
+                    }
+                }
+                if (t < bestT) {
+                    bestT = t;
+                    hitT = t;
+                    hitU = u;
+                    hitV = v;
+                    hitPrim = prim;
+                    found = true;
+                }
+            }
+        } else {
+            const uint a = node.child;
+            const uint b = node.child + 1;
+            float nearA, nearB;
+            const bool hitA = SwBoxHit(SwLoadNode(a), org, invDir, tMin, bestT, nearA);
+            const bool hitB = SwBoxHit(SwLoadNode(b), org, invDir, tMin, bestT, nearB);
+            if (hitA && hitB) {
+                if (nearA < nearB) {
+                    if (sp + 2 < 96) { stack[sp++] = b; stack[sp++] = a; }
+                } else if (sp + 2 < 96) {
+                    stack[sp++] = a; stack[sp++] = b;
+                }
+            } else if (hitA && sp < 96) {
+                stack[sp++] = a;
+            } else if (hitB && sp < 96) {
+                stack[sp++] = b;
+            }
+        }
+    }
+    return found;
+}
+#endif // USE_SW_BVH
+
 Hit TraceRay(float3 o, float3 d, float tmax, uint seed)
 {
+    Hit h = (Hit)0;
+#if defined(USE_SW_BVH)
+    float t, u, v;
+    uint prim;
+    if (SwClosestHit(o, d, 0.0f, tmax, seed, true, t, u, v, prim)) {
+        h.hit = true;
+        h.t = t;
+        h.prim = prim;
+        h.bc = float2(u, v);
+    }
+    return h;
+#else
     RayDesc ray;
     ray.Origin = o; ray.Direction = d; ray.TMin = 0.0; ray.TMax = tmax;
     RayQuery<RAY_FLAG_NONE> q;
@@ -192,24 +374,64 @@ Hit TraceRay(float3 o, float3 d, float tmax, uint seed)
             if (AlphaPass(prim, q.CandidateTriangleBarycentrics(), seed)) q.CommitNonOpaqueTriangleHit();
         }
     }
-    Hit h = (Hit)0;
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return h;
     h.hit = true;
     h.t = q.CommittedRayT();
     h.prim = q.CommittedPrimitiveIndex() + (q.CommittedGeometryIndex() == 1 ? nOpaque : 0);
     h.bc = q.CommittedTriangleBarycentrics();
     return h;
+#endif
 }
 
 // Shadow-ray transmittance. Smooth-ish glass is treated as a straight-through filter (Fresnel transmission and base tint per
 // interface, Beer absorption from the signed front/back hit distances, so candidate order does not matter); anything else blocks.
 float3 Transmittance(float3 o, float3 d, float tmax)
 {
+    float3 T = 1, tau = 0;
+
+#if defined(USE_SW_BVH)
+    // The compute path walks transparent layers in ray order by repeatedly
+    // finding the next closest surface. Alpha-cutout rays are discarded inside
+    // SwClosestHit; coverage and glass are accumulated here.
+    float tMin = 0.0f;
+    [loop] for (int layer = 0; layer < 128; ++layer) {
+        float hitT, u, v;
+        uint prim;
+        if (!SwClosestHit(o, d, tMin, tmax, 0, false, hitT, u, v, prim)) break;
+
+        const uint mid = gTriInfo.Load(prim * 8);
+        const Material m = LoadMat(mid);
+
+        if (m.alphaMode == 3) {  // constant coverage: fractional opacity
+            T *= 1.0f - m.alphaCutoff;
+            tMin = hitT + max(1e-6f, hitT * 1e-6f);
+            if (max(T.r, max(T.g, T.b)) < 1e-4) return 0;
+            continue;
+        }
+
+        if (m.transmission <= 0 || m.rough * m.rough > PASS_ALPHA) return 0;
+
+        Tri tri = LoadTri(prim);
+        float3 ng = normalize(cross(tri.p1 - tri.p0, tri.p2 - tri.p0));
+        if (dot(ng, tri.n0 + tri.n1 + tri.n2) < 0) ng = -ng;
+        const float cd = dot(ng, d);
+        const bool front = cd < 0;
+        const bool thin = (m.flags & 1u) != 0;
+        const float F = thin ? FrThin(abs(cd), m.ior)
+                             : FrDielectric(abs(cd), front ? m.ior : 1.0f / m.ior);
+
+        T *= m.transmission * m.base * (1 - F);
+        if (!thin) tau += (front ? -1.0f : 1.0f) * hitT * m.sigma;
+        if (max(T.r, max(T.g, T.b)) < 1e-4) return 0;
+
+        tMin = hitT + max(1e-6f, hitT * 1e-6f);
+    }
+    return T * exp(-max(tau, 0));
+#else
     RayDesc ray;
     ray.Origin = o; ray.Direction = d; ray.TMin = 0.0; ray.TMax = tmax;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(gScene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFF, ray);
-    float3 T = 1, tau = 0;
     bool dead = false;
     while (q.Proceed())
     {
@@ -239,6 +461,7 @@ float3 Transmittance(float3 o, float3 d, float tmax)
     }
     if (dead || q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) return 0;
     return T * exp(-max(tau, 0));
+#endif
 }
 
 // ---------------- environment ----------------
