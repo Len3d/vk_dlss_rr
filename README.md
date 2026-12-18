@@ -38,13 +38,21 @@ vk_dlss_rr/
 | --- | --- |
 | `pt/bin/denoiser.bin` (322 KB) | convolutional U-Net denoiser, loaded at runtime |
 | `pt/bin/denoiser_tf.bin` (824 KB) | Transformer denoiser, loaded at runtime |
-| `pt/bin/denoiser_tfsr.bin` (1484 KB) | Transformer-SR, with the display-resolution wide head |
+| `pt/bin/denoiser_tfsr.bin` (1484 KB) | Transformer-SR default, display-resolution wide head, fine-tuned on static camera sequences |
+| `pt/bin/denoiser_tfsr_base.bin` (1484 KB) | Transformer-SR base model, wide head before the static-camera fine-tune |
 | `pt/train/ckpt.pt`, `ckpt_tf*.pt`, `ckpt_tfsr*.pt` | matching PyTorch checkpoints for further training or regression |
 
+`denoiser_tfsr.bin` is the default and the file the renderer loads. It is the
+same network as `denoiser_tfsr_base.bin`, further trained for 3000 steps on
+static camera sequences: temporal flicker on static views drops by roughly an
+order of magnitude, while PSNR on moving content gives up about 0.3 dB. Use the
+base model when motion quality matters more than static stability, and the
+default otherwise.
+
 Alternative exports that differ from the shipped defaults are tracked too:
-`denoiser_tfsr_st`, `_old`, `_prespec` and `denoiser_tf_v1`, `_v2`, `_v3`,
+`denoiser_tfsr_old`, `denoiser_tfsr_prespec` and `denoiser_tf_v1`, `_v2`, `_v3`,
 `_v3acde_backup`. Copy one over `denoiser_tfsr.bin` / `denoiser_tf.bin` to try
-it. Byte-identical copies of the default export (`_hq`, `_wide_v1`) are ignored.
+it. Byte-identical copies of the base export (`_hq`, `_wide_v1`) are ignored.
 
 The `.bin` files are inference weights exported by the training scripts and are
 read from the directory containing the executable at startup. The `.pt` files
