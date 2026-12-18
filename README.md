@@ -183,12 +183,12 @@ PathTracer.exe --scene cornell --w 480 --h 270 --frames 6 --shot cornell.bmp --n
 ```
 
 `--fp32` is accepted for explicit control but is not required on a device
-without cooperative matrix support. Mesa lavapipe can also be selected with
-`VK_DRIVER_FILES`; it exercises the same compute fallback.
+without cooperative matrix support.
 
-`pt/bin/run_sw.bat` wraps the software-friendly defaults (the built-in `cornell`
-scene and `--no-dlss --fp32`). Without `--scene` the tracer falls back to
-`cornell`, a fully procedural box that needs no `assets/` files.
+`pt/bin/run_sw.bat` wraps the fallback-friendly defaults (the built-in `cornell`
+scene and `--no-dlss --fp32`) and leaves device selection to the Vulkan loader.
+Without `--scene` the tracer falls back to `cornell`, a fully procedural box that
+needs no `assets/` files.
 
 Procedural `proc:<seed>` scenes and any `assets/`-based scene name read textures,
 imported models and HDRIs from `pt/assets/` (`scenes/`, `glb/`, `obj/`, `hdri/`).
