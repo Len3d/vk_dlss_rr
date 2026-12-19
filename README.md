@@ -42,7 +42,8 @@ vk_dlss_rr/
 | `pt/bin/denoiser_tfsr.bin` (1485 KB) | Transformer-SR default: static-camera fine-tune "v4st3", display-resolution wide head |
 | `pt/bin/denoiser_tfsr_st.bin` (1485 KB) | previous default: the earlier 3000-step static fine-tune "v3st", kept for A/B |
 | `pt/bin/denoiser_tfsr_base.bin` (1485 KB) | Transformer-SR base model, wide head before any static-camera fine-tune |
-| `pt/train/ckpt.pt`, `ckpt_tf*.pt`, `ckpt_tfsr*.pt` | matching PyTorch checkpoints for further training or regression |
+| `pt/train/ckpt_tfsr4_st3.pt` (4.5 MB) | checkpoint of the shipped Transformer-SR default: re-export the weight, re-evaluate it or resume from it |
+| `pt/train/ckpt.pt`, `ckpt_tf*.pt`, `ckpt_tfsr*.pt` | other PyTorch checkpoints for regression and further training |
 
 `denoiser_tfsr.bin` is the default and the file the renderer loads. It is a
 380k-parameter Transformer-SR with a wide display-resolution head, exported as
@@ -94,9 +95,12 @@ the exact chain that produced the shipped default: fine-tune, export the weight,
 then evaluate it (`train/eval_v4st3.txt` is the log it wrote).
 
 The datasets (`data*`, `val*`, `st`, `par`, `spp`) are not part of this
-repository, so the shipped `.pt` checkpoints are the resume points. The v4
-lineage checkpoints behind the default stay on the training machine; only the
-resulting `denoiser_tfsr.bin` and its evaluation log are kept here.
+repository, so the checkpoints are the resume points. `ckpt_tfsr4_st3.pt` is
+shipped: it is the exact state that `denoiser_tfsr.bin` was exported from, so the
+weight can be re-exported or re-evaluated (`eval_v4.py ckpt_tfsr4_st3.pt`) without
+the training data. The intermediate checkpoints of the v4 lineage
+(`ckpt_tfsr4.pt`, `ckpt_tfsr4_st.pt`, `ckpt_tfsr4_st2.pt`) stay on the training
+machine, since they cannot be resumed without the datasets anyway.
 
 ## Denoised vs. raw
 
