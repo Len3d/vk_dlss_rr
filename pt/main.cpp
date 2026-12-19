@@ -78,7 +78,7 @@ static float g_dYaw, g_dPitch;
 static std::vector<int> g_pressed;
 static bool g_quit;
 static bool g_liveCam = false;
-static float g_clampMax = 60.f, g_refClamp = 60.f; static uint32_t g_spp = 1; static bool g_dither = true;
+static float g_clampMax = 60.f, g_refClamp = 60.f, g_tfsrClamp = 16.f; static uint32_t g_spp = 1; static bool g_dither = true;
 static float g_forceFrameMs = 0;
 static float g_testPathScale = 1.0f; // fraction of the fly-through path covered; <1 gives realistic sub-pixel-to-few-pixel per-frame motion
 static int g_denoiser = 5;          // 0 = conv U-Net, 1 = DLSS-RR, 2 = none (bilinear), 3 = transformer, 4 = SVGF + FSR1, 5 = transformer-SR (default)
@@ -1474,7 +1474,7 @@ public:
         P.viewProj = vp; P.prevViewProj = havePrev ? prevVP : vp;
         P.camPos = camPos; P.tanHalfFov = tanf(fovY * 0.5f); XMStoreFloat3(&P.camRight, r); P.aspect = aspect; XMStoreFloat3(&P.camUp, u); P.frame = frameIdx; P.camFwd = fwd; P.exposure = exposure;
         P.jitter[0] = jx; P.jitter[1] = jy; P.renderW = renderW; P.renderH = renderH; P.dispW = g_dispW; P.dispH = g_dispH; P.maxBounces = bounces; P.tonemapSrc = (mode >= 0 && !noDn) ? 1 : 0;
-        P.spp = g_spp; P.ditherOn = g_dither ? 1 : 0; P.clampMax = g_clampMax; P.nOpaque = scene.nOpaque;
+        P.spp = g_spp; P.ditherOn = g_dither ? 1 : 0; P.clampMax = (useTfSR && !g_skipDn) ? std::min(g_clampMax, g_tfsrClamp) : g_clampMax; P.nOpaque = scene.nOpaque;
         P.numLights = (uint32_t)scene.lights.size(); P.envOn = scene.env.w ? 1 : 0; P.envW = scene.env.w; P.envH = scene.env.h;
         P.envCos = cosf(XMConvertToRadians(g_envRot)); P.envSin = sinf(XMConvertToRadians(g_envRot)); P.envScale = scene.envScale; P.preExposure = preExp;
         P.pEnv = !P.envOn ? 0.0f : P.numLights ? 0.5f : 1.0f;
@@ -2101,7 +2101,11 @@ public:
                     auto c = ReadRB(rbCol); const uint16_t* h = (const uint16_t*)c.data();
                     auto addB = [&](size_t i, size_t t) {
                         ++nb[i]; ns[i] += bs;
-                        for (int ch = 0; ch < 3; ++ch) { double v = H2F(h[t * 4 + ch]); s1[i * 3 + ch] += bs * v; s2[i * 3 + ch] += bs * v * v; }
+                        for (int ch = 0; ch < 3; ++ch) {
+                            // keep the running sums finite: one NaN / inf sample would otherwise poison the whole pixel's reference
+                            double v = H2F(h[t * 4 + ch]); if (v != v) v = 0; else v = std::min(std::max(v, 0.0), 65504.0);
+                            s1[i * 3 + ch] += bs * v; s2[i * 3 + ch] += bs * v * v;
+                        }
                     };
                     if (tail) { for (size_t t = 0; t < np && slot[t] != 0xffffffffu; ++t) addB(slot[t], t); for (size_t i = 0; i < np; ++i) act[i] = 0; for (uint32_t i : list) act[i] = 1; }
                     else for (size_t i = 0; i < np; ++i) if (act[i]) addB(i, i);
@@ -2124,7 +2128,7 @@ public:
                 }
                 size_t cap = 0; double fe = 0;
                 for (size_t i = 0; i < np; ++i) {
-                    for (int ch = 0; ch < 3; ++ch) rgb[i * 3 + ch] = (float)(s1[i * 3 + ch] / std::max(1, ns[i]));
+                    for (int ch = 0; ch < 3; ++ch) { double v = s1[i * 3 + ch] / std::max(1, ns[i]); rgb[i * 3 + ch] = (float)(v != v ? 0.0 : std::min(std::max(v, 0.0), 65504.0)); }  // finite, >= 0: mirrors the nan_to_num().clip(0) in train/denoiser.py
                     sppSum += ns[i]; sppMax = std::max(sppMax, ns[i]);
                     if (adapt) { double e = pixErr(i); if (e > g_refNoise) { ++cap; fe = std::max(fe, e); } }
                 }
@@ -2225,6 +2229,7 @@ int main(int argc, char** argv)
         else if (a == "--dump-seed" && i + 1 < argc) dumpSeed = atoi(argv[++i]);
         else if (a == "--dump-frames" && i + 1 < argc) dumpFrames = atoi(argv[++i]);
         else if (a == "--ref-clamp" && i + 1 < argc) g_refClamp = (float)atof(argv[++i]);
+        else if (a == "--tfsr-clamp" && i + 1 < argc) g_tfsrClamp = (float)atof(argv[++i]);
         else if (a == "--dump-spp" && i + 1 < argc) dumpSpp = atoi(argv[++i]);
         else if (a == "--ref-noise" && i + 1 < argc) g_refNoise = (float)atof(argv[++i]);
         else if (a == "--ref-batch" && i + 1 < argc) g_refBatch = std::max(1, atoi(argv[++i]));

@@ -47,8 +47,9 @@ p.add_argument('--long-frac', type=float, default=0.0, help='fraction of batches
 p.add_argument('--long-t', type=int, default=32, help='BPTT window of the long static batches')
 p.add_argument('--lw', type=float, default=0.0, help='weight of the multi-lag (4 / 16 frames) low-frequency stability loss on static sequences')
 p.add_argument('--static-avg-ref', action='store_true', help='static sequences with per-frame references train against their temporal mean (sqrt(T) less reference noise)')
+p.add_argument('--in-clamp', type=float, default=None, help='cap the noisy input max channel per sample (renderer --tfsr-clamp; 16 matches the --ref-clamp of the references)')
 args = p.parse_args()
-import denoiser; denoiser.FIX = args.fix; denoiser.LEGACY = args.legacy
+import denoiser; denoiser.FIX = args.fix; denoiser.LEGACY = args.legacy; denoiser.IN_CLAMP = args.in_clamp
 if args.out is None: args.out = {'conv': os.path.join(_PT, 'bin', 'denoiser.bin'), 'tf': os.path.join(_PT, 'bin', 'denoiser_tf.bin'), 'tfsr': os.path.join(_PT, 'bin', 'denoiser_tfsr.bin')}[args.arch]
 if args.ckpt is None: args.ckpt = {'conv': os.path.join(_HERE, 'ckpt.pt'), 'tf': os.path.join(_HERE, 'ckpt_tf.pt'), 'tfsr': os.path.join(_HERE, 'ckpt_tfsr.pt')}[args.arch]
 export_fn = {'conv': export, 'tf': export_tf, 'tfsr': export_tfsr}[args.arch]

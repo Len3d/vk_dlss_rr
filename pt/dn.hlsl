@@ -24,6 +24,15 @@ struct PC {
 [[vk::binding(8, 0)]] Texture2D<float4> gExpZ;
 [[vk::binding(9, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> oOut;
 
+// The 1-spp colour is stored as rgba16f: a firefly above 65504 saturates to inf and a degenerate hit can leave NaN.
+// Mirrors the nan_to_num(nan=0, posinf=65504, neginf=0) applied to the noisy input by train/denoiser.py.
+float3 LoadCol(int2 p)
+{
+    float3 c = gColor.Load(int3(p, 0)).rgb;
+    if (any(isnan(c))) c = 0;
+    return min(max(c, 0.0), 65504.0);
+}
+
 // Gathers the current-frame sample nearest to every display pixel, warps the previous output onto it and builds the 24 input features.
 [numthreads(8, 8, 1)]
 void DnPrep(uint3 tid : SV_DispatchThreadID)
@@ -44,7 +53,7 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
         o = (float2(s) + 0.5) - u;
     }
 
-    float3 col = max(gColor.Load(int3(s, 0)).rgb, 0);
+    float3 col = LoadCol(s);
     float3 dif = gDif.Load(int3(s, 0)).rgb;
     float3 spc = gSpec.Load(int3(s, 0)).rgb;
     float4 nr = gNrm.Load(int3(s, 0));
@@ -106,7 +115,7 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
         {
             int2 sp = s + int2(dx2, dy);
             if (any(sp < 0) || sp.x >= (int)pc.renderW || sp.y >= (int)pc.renderH) continue;
-            float3 c = log(1.0 + max(gColor.Load(int3(sp, 0)).rgb, 0)); m1 += c; m2 += c * c; cnt += 1;
+            float3 c = log(1.0 + LoadCol(sp)); m1 += c; m2 += c * c; cnt += 1;
         }
         m1 /= cnt; float3 sd = sqrt(max(m2 / cnt - m1 * m1, 0));
         float kk = 4.0 - 2.5 * saturate((spd - 2.0) / 6.0);

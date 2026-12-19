@@ -952,7 +952,9 @@ void PT(uint3 tid : SV_DispatchThreadID)
     if (lm > clampMax) radiance *= clampMax / lm;
     accum += radiance;
     }
-    oColor[opx] = float4(accum / spp, 1);
+    float3 outc = accum / spp;
+    if (any(isnan(outc)) || any(isinf(outc))) outc = 0;
+    oColor[opx] = float4(min(outc, 65504.0), 1);  // rgba16f target: clamp to the fp16 max so a firefly can never be stored as inf
 }
 
 float3 ACES(float3 x)

@@ -6,6 +6,7 @@ import torch.nn.functional as F
 
 FIX = 0  # inference-time history fixes (mirrors DnPrep p27): bit0 = 4-tap same-surface history, bit1 = speed-adaptive history clip
 LAST_DIS = None
+IN_CLAMP = None  # cap each (1-spp) input sample's max channel, like the renderer's clampMax (tfsr: 16 = the reference cap)
 LEGACY = False  # True (+ zero wsd/wsn/wtd/wtn/wtv) reproduces the v3 transformer: no Catmull-Rom, no geometry gating
 # (cin, cout, stride) - mirrors dn.hlsl / main.cpp layer table
 LAYERS = [(24, 16, 1), (16, 32, 2), (32, 32, 1), (32, 48, 2), (48, 48, 1), (80, 32, 1), (48, 16, 1), (16, 4, 1)]
@@ -43,14 +44,15 @@ class Seq:
         def take(nbytes):
             nonlocal o
             r = raw[o:o + nbytes]; o += nbytes; return r
-        col = take(n * 8).view(np.float16).reshape(n, 4)[:, :3].astype(np.float32)
+        col = np.nan_to_num(take(n * 8).view(np.float16).reshape(n, 4)[:, :3].astype(np.float32), nan=0.0, posinf=65504.0, neginf=0.0)  # fp16 overflow (firefly) -> inf
+        if IN_CLAMP: col *= np.minimum(1.0, IN_CLAMP / np.maximum(col.max(1, keepdims=True), 1e-6))
         dif = take(n * 4).reshape(n, 4)[:, :3].astype(np.float32) / 255.0
         spc = take(n * 4).reshape(n, 4)[:, :3].astype(np.float32) / 255.0
         nr = take(n * 8).view(np.float16).reshape(n, 4).astype(np.float32)
         dep = take(n * 4).view(np.float32).reshape(n, 1)
         mv = take(n * 4).view(np.float16).reshape(n, 2).astype(np.float32)
         ez = take(n * 4).view(np.float32).reshape(n, 1)
-        cat = np.concatenate([col, dif, spc, nr, dep, mv, ez], axis=1)  # 17 channels
+        cat = np.nan_to_num(np.concatenate([col, dif, spc, nr, dep, mv, ez], axis=1), nan=0.0, posinf=1e5, neginf=-1e5)  # 17 channels
         cat = np.ascontiguousarray(cat.T.reshape(17, rh, rw))
         return jit, cat
 
@@ -58,7 +60,7 @@ class Seq:
         if self.ref_fixed is not None: return self.ref_fixed
         f = min(f, self.ref_frames - 1)
         n = self.dh * self.dw * 3
-        return np.fromfile(self.refpath, dtype=np.float32, count=n, offset=24 + f * n * 4).reshape(self.dh, self.dw, 3)
+        return np.nan_to_num(np.fromfile(self.refpath, dtype=np.float32, count=n, offset=24 + f * n * 4).reshape(self.dh, self.dw, 3), nan=0.0, posinf=65504.0, neginf=0.0).clip(0, None)
 
 
 def _gather(img, idx):
