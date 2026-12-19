@@ -3,8 +3,9 @@
 Vulkan path tracer with a hardware `VK_KHR_ray_query` path and a pure-compute
 SAH BVH fallback for devices without ray-tracing extensions. Self-trained
 neural denoisers include a convolutional U-Net, Transformer, and
-Transformer-SR (native learned upscaling); NVIDIA DLSS-RR and SVGF+FSR1 are
-available as reference paths on supported hardware.
+Transformer-SR (native learned upscaling, shipped as a 1.5 MB static-camera
+fine-tune); NVIDIA DLSS-RR and SVGF+FSR1 are available as reference paths on
+supported hardware.
 
 This repository contains only the sources, shaders, model weights, and the parts
 of the DLSS SDK that are actually needed. It does **not** include the
@@ -38,16 +39,42 @@ vk_dlss_rr/
 | --- | --- |
 | `pt/bin/denoiser.bin` (322 KB) | convolutional U-Net denoiser, loaded at runtime |
 | `pt/bin/denoiser_tf.bin` (824 KB) | Transformer denoiser, loaded at runtime |
-| `pt/bin/denoiser_tfsr.bin` (1484 KB) | Transformer-SR default, display-resolution wide head, fine-tuned on static camera sequences |
-| `pt/bin/denoiser_tfsr_base.bin` (1484 KB) | Transformer-SR base model, wide head before the static-camera fine-tune |
+| `pt/bin/denoiser_tfsr.bin` (1485 KB) | Transformer-SR default: static-camera fine-tune "v4st3", display-resolution wide head |
+| `pt/bin/denoiser_tfsr_st.bin` (1485 KB) | previous default: the earlier 3000-step static fine-tune "v3st", kept for A/B |
+| `pt/bin/denoiser_tfsr_base.bin` (1485 KB) | Transformer-SR base model, wide head before any static-camera fine-tune |
 | `pt/train/ckpt.pt`, `ckpt_tf*.pt`, `ckpt_tfsr*.pt` | matching PyTorch checkpoints for further training or regression |
 
-`denoiser_tfsr.bin` is the default and the file the renderer loads. It is the
-same network as `denoiser_tfsr_base.bin`, further trained for 3000 steps on
-static camera sequences: temporal flicker on static views drops by roughly an
-order of magnitude, while PSNR on moving content gives up about 0.3 dB. Use the
-base model when motion quality matters more than static stability, and the
-default otherwise.
+`denoiser_tfsr.bin` is the default and the file the renderer loads. It is a
+380k-parameter Transformer-SR with a wide display-resolution head, exported as
+fp32 (1520608 bytes = 380152 x 4). The shipped weights are the third stage of
+the same lineage as `denoiser_tfsr_base.bin`: a 4000-step retrain on the full
+HQ / flat / static / slow mix, a 3000-step static-camera fine-tune on top of it
+(with `--static-avg-ref`, the sequence mean as target), and a final 1000-step
+polish with a softer long-sequence weight (`chain_v4st3.py`,
+`--long-frac 0.35 --lw 3`).
+
+The earlier 3000-step fine-tune is still in the tree as
+`denoiser_tfsr_st.bin` ("v3st", the previous default). Against it the shipped
+default wins 0.2-0.9 dB on every validation set and cuts moving-sequence flicker
+by about 30%, while static flicker stays where it was:
+
+| Validation set (scale) | v3st PSNR | default PSNR | v3st flicker | default flicker |
+| --- | --- | --- | --- | --- |
+| hq long (1.5x) | 32.14 dB | 32.70 dB | 0.00058 | 0.00059 |
+| hq moving (1.0x) | 31.76 dB | 31.93 dB | 0.00079 | 0.00055 |
+| flat long (1.5x) | 40.04 dB | 40.25 dB | 0.00011 | 0.00012 |
+| flat moving (1.0x) | 35.54 dB | 36.48 dB | 0.00078 | 0.00050 |
+| cornell long (1.5x) | 39.50 dB | 40.22 dB | 0.00014 | 0.00010 |
+| slow long (1.5x) | 32.98 dB | 33.38 dB | - | - |
+
+PSNR is measured against the reference path-traced frames, flicker as the
+static-scene temporal error of the network output (lower is better); "long"
+means a long-sequence validation with the network state carried over, "moving"
+a camera-motion validation. Use `denoiser_tfsr_base.bin` when a specific scene
+wants the pre-fine-tune sharpness and the static stability does not matter.
+
+`denoiser_tfsr_st.bin` is not selected at runtime: copy it over
+`denoiser_tfsr.bin` to compare the two fine-tunes.
 
 Alternative exports that differ from the shipped defaults are tracked too:
 `denoiser_tfsr_old`, `denoiser_tfsr_prespec` and `denoiser_tf_v1`, `_v2`, `_v3`,
@@ -58,19 +85,34 @@ The `.bin` files are inference weights exported by the training scripts and are
 read from the directory containing the executable at startup. The `.pt` files
 are not used at runtime.
 
+## Transformer-SR training
+
+`pt/train/train.py --arch tfsr` is the training entry point, `pt/train/eval_v4.py`
+evaluates a checkpoint over four validation sets (hq, flat, cornell, slow) and
+prints PSNR, temporal error and static flicker, and `pt/train/chain_v4st3.py` is
+the exact chain that produced the shipped default: fine-tune, export the weight,
+then evaluate it (`train/eval_v4st3.txt` is the log it wrote).
+
+The datasets (`data*`, `val*`, `st`, `par`, `spp`) are not part of this
+repository, so the shipped `.pt` checkpoints are the resume points. The v4
+lineage checkpoints behind the default stay on the training machine; only the
+resulting `denoiser_tfsr.bin` and its evaluation log are kept here.
+
 ## Denoised vs. raw
 
-The same view rendered twice at 1 spp and shown at full display resolution: raw
+The same view rendered twice at 1 spp and shown at display resolution: raw
 path-traced output on the left, Transformer-SR on the right (learned denoiser
-plus its display-resolution upscaling head, 1.4 MB of weights). Camera and
-viewpoint are identical, so the only difference is the network.
+plus its display-resolution upscaling head, 1.5 MB of weights). Both panels are
+the centre 800x900 crop of a 1600x900 frame taken after 160 frames of warm-up,
+with an identical camera, so the only difference is the network.
 
 ![Raw 1 spp vs. Transformer-SR](compare_tfsr_vs_raw.png)
 
-Grey-level RMS after removing a 2 px gaussian falls from 44.0 to 7.9, about 5.6x
-less high-frequency speckle, and the 8 px mid-frequency band drops from 52.5 to
-15.0. Edge silhouettes, the tile joints and the wood grain survive while the
-1 spp noise disappears.
+Residual RMS against a 2 px gaussian falls from 45.4 to 7.3 grey levels, about
+6.2x less high-frequency speckle, and the 8 px band drops from 53.6 to 14.8
+(3.6x). Edge silhouettes, the tile joints, the wood grain and the stone basin
+rim survive while the 1 spp noise disappears; wall texture stays slightly
+smoother than with the previous default at equal or lower residual noise.
 
 ## Requirements
 
