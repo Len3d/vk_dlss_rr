@@ -1,0 +1,10 @@
+{} long static train; 12 long static val
+{1.5: 6, 1.72: 6, 1.0: 6, 2.0: 6, 3.0: 6} train; 0 fast train; 0 spec train; 90 val; 0 fast val; 0 spec val; 15 static train
+params 380152
+  long scale 1.5: PSNR noisy 10.47 -> net 32.91 dB | TCoh(8x8 LF temporal err) 0.351e-3 | LF err 7.743e-3 | LF32 err 4.242e-3 | dark specks 16.12e-3 | ghost err 22.63e-3 | grad err 24.37e-3 | edge contrast 73.6% | metal PSNR 26.31 | static flicker net 0.00063 (ref 0.00000) | LF wobble 0.871e-3
+  long scale 2.0: PSNR noisy 10.46 -> net 31.63 dB | TCoh(8x8 LF temporal err) 0.424e-3 | LF err 9.222e-3 | LF32 err 4.981e-3 | dark specks 20.50e-3 | ghost err 26.02e-3 | grad err 26.19e-3 | edge contrast 65.7% | metal PSNR 25.15 | static flicker net 0.00068 (ref 0.00000) | LF wobble 1.203e-3
+  val  scale 1.0: PSNR noisy 11.30 -> net 31.74 dB | TCoh(8x8 LF temporal err) 5.888e-3 | LF err 8.981e-3 | LF32 err 4.906e-3 | dark specks 18.75e-3 | ghost err 25.88e-3 | grad err 26.19e-3 | edge contrast 64.4% | metal PSNR 25.90 | static flicker net 0.00165 (ref 0.00000)
+  val  scale 1.5: PSNR noisy 11.28 -> net 30.80 dB | TCoh(8x8 LF temporal err) 6.984e-3 | LF err 10.623e-3 | LF32 err 5.429e-3 | dark specks 21.38e-3 | ghost err 28.90e-3 | grad err 26.52e-3 | edge contrast 59.2% | metal PSNR 24.76 | static flicker net 0.00110 (ref 0.00000)
+  val  scale 1.72: PSNR noisy 11.28 -> net 30.34 dB | TCoh(8x8 LF temporal err) 7.406e-3 | LF err 11.524e-3 | LF32 err 5.978e-3 | dark specks 22.49e-3 | ghost err 30.24e-3 | grad err 26.91e-3 | edge contrast 56.4% | metal PSNR 24.17 | static flicker net 0.00100 (ref 0.00000)
+  val  scale 2.0: PSNR noisy 11.27 -> net 29.77 dB | TCoh(8x8 LF temporal err) 8.006e-3 | LF err 12.658e-3 | LF32 err 6.572e-3 | dark specks 24.16e-3 | ghost err 32.09e-3 | grad err 27.46e-3 | edge contrast 52.6% | metal PSNR 23.65 | static flicker net 0.00103 (ref 0.00000)
+  val  scale 3.0: PSNR noisy 11.24 -> net 28.34 dB | TCoh(8x8 LF temporal err) 9.720e-3 | LF err 15.910e-3 | LF32 err 8.377e-3 | dark specks 29.51e-3 | ghost err 36.02e-3 | grad err 29.18e-3 | edge contrast 42.4% | metal PSNR 22.68 | static flicker net 0.00092 (ref 0.00000)

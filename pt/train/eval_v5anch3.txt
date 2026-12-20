@@ -1,0 +1,24 @@
+== dyn(move)
+  val  scale 1.0: PSNR noisy 14.37 -> net 32.53 dB | TCoh(8x8 LF temporal err) 3.604e-3 | LF err 10.239e-3 | LF32 err 7.726e-3 | dark specks 8.71e-3 | ghost err 24.12e-3 | grad err 18.21e-3 | edge contrast 64.5% | metal PSNR 27.15
+  val  scale 1.5: PSNR noisy 14.35 -> net 31.58 dB | TCoh(8x8 LF temporal err) 4.232e-3 | LF err 11.564e-3 | LF32 err 8.412e-3 | dark specks 9.81e-3 | ghost err 26.90e-3 | grad err 18.05e-3 | edge contrast 58.2% | metal PSNR 26.27
+  val  scale 1.72: PSNR noisy 14.34 -> net 31.24 dB | TCoh(8x8 LF temporal err) 4.480e-3 | LF err 12.115e-3 | LF32 err 8.658e-3 | dark specks 10.49e-3 | ghost err 27.87e-3 | grad err 18.14e-3 | edge contrast 55.2% | metal PSNR 25.96
+  val  scale 2.0: PSNR noisy 14.34 -> net 30.68 dB | TCoh(8x8 LF temporal err) 4.827e-3 | LF err 12.997e-3 | LF32 err 9.050e-3 | dark specks 11.50e-3 | ghost err 29.78e-3 | grad err 18.34e-3 | edge contrast 51.1% | metal PSNR 25.48
+  val  scale 3.0: PSNR noisy 14.30 -> net 29.30 dB | TCoh(8x8 LF temporal err) 5.983e-3 | LF err 15.344e-3 | LF32 err 10.137e-3 | dark specks 14.07e-3 | ghost err 32.25e-3 | grad err 19.19e-3 | edge contrast 41.1% | metal PSNR 24.34
+== dyn(static)
+  val  scale 1.0: PSNR noisy 13.09 -> net 33.47 dB | TCoh(8x8 LF temporal err) 1.509e-3 | LF err 8.940e-3 | LF32 err 6.464e-3 | dark specks 7.33e-3 | ghost err 21.48e-3 | grad err 19.88e-3 | edge contrast 83.5% | metal PSNR 28.26
+  val  scale 1.5: PSNR noisy 13.09 -> net 32.51 dB | TCoh(8x8 LF temporal err) 1.516e-3 | LF err 10.322e-3 | LF32 err 6.753e-3 | dark specks 9.52e-3 | ghost err 24.03e-3 | grad err 19.37e-3 | edge contrast 76.6% | metal PSNR 26.40
+  val  scale 1.72: PSNR noisy 13.08 -> net 32.03 dB | TCoh(8x8 LF temporal err) 1.524e-3 | LF err 11.287e-3 | LF32 err 8.032e-3 | dark specks 10.03e-3 | ghost err 24.42e-3 | grad err 19.56e-3 | edge contrast 74.5% | metal PSNR 25.89
+  val  scale 2.0: PSNR noisy 13.07 -> net 31.43 dB | TCoh(8x8 LF temporal err) 1.582e-3 | LF err 12.393e-3 | LF32 err 8.228e-3 | dark specks 11.18e-3 | ghost err 26.19e-3 | grad err 20.02e-3 | edge contrast 69.8% | metal PSNR 25.44
+  val  scale 3.0: PSNR noisy 13.04 -> net 29.49 dB | TCoh(8x8 LF temporal err) 1.643e-3 | LF err 15.400e-3 | LF32 err 9.562e-3 | dark specks 15.86e-3 | ghost err 29.47e-3 | grad err 21.15e-3 | edge contrast 53.2% | metal PSNR 23.51
+== dyn(slow)
+  val  scale 1.0: PSNR noisy 10.79 -> net 27.22 dB | TCoh(8x8 LF temporal err) 4.151e-3 | LF err 20.862e-3 | LF32 err 18.404e-3 | dark specks 20.49e-3 | ghost err 32.70e-3 | grad err 24.48e-3 | edge contrast 66.6% | metal PSNR 25.20
+  val  scale 1.5: PSNR noisy 10.78 -> net 26.97 dB | TCoh(8x8 LF temporal err) 4.085e-3 | LF err 23.958e-3 | LF32 err 21.342e-3 | dark specks 22.90e-3 | ghost err 36.88e-3 | grad err 25.01e-3 | edge contrast 61.4% | metal PSNR 25.39
+  val  scale 1.72: PSNR noisy 10.77 -> net 26.45 dB | TCoh(8x8 LF temporal err) 3.991e-3 | LF err 25.246e-3 | LF32 err 22.677e-3 | dark specks 24.39e-3 | ghost err 37.66e-3 | grad err 25.47e-3 | edge contrast 59.8% | metal PSNR 25.22
+  val  scale 2.0: PSNR noisy 10.76 -> net 26.26 dB | TCoh(8x8 LF temporal err) 4.009e-3 | LF err 26.097e-3 | LF32 err 23.469e-3 | dark specks 25.22e-3 | ghost err 39.41e-3 | grad err 25.66e-3 | edge contrast 56.6% | metal PSNR 24.36
+  val  scale 3.0: PSNR noisy 10.74 -> net 25.41 dB | TCoh(8x8 LF temporal err) 4.269e-3 | LF err 28.335e-3 | LF32 err 24.706e-3 | dark specks 29.57e-3 | ghost err 40.84e-3 | grad err 26.79e-3 | edge contrast 47.7% | metal PSNR 24.79
+== cornell(anim, test)
+  val  scale 1.0: PSNR noisy 20.39 -> net 37.83 dB | TCoh(8x8 LF temporal err) 1.791e-3 | LF err 6.367e-3 | LF32 err 5.338e-3 | dark specks 1.05e-3 | ghost err 13.94e-3 | grad err 10.97e-3 | edge contrast 90.0% | metal PSNR 33.72
+  val  scale 1.5: PSNR noisy 20.37 -> net 37.31 dB | TCoh(8x8 LF temporal err) 2.006e-3 | LF err 6.598e-3 | LF32 err 5.229e-3 | dark specks 1.69e-3 | ghost err 14.95e-3 | grad err 10.62e-3 | edge contrast 83.4% | metal PSNR 32.16
+  val  scale 1.72: PSNR noisy 20.34 -> net 36.84 dB | TCoh(8x8 LF temporal err) 2.064e-3 | LF err 7.062e-3 | LF32 err 5.519e-3 | dark specks 1.92e-3 | ghost err 15.33e-3 | grad err 10.74e-3 | edge contrast 80.1% | metal PSNR 31.19
+  val  scale 2.0: PSNR noisy 20.31 -> net 36.46 dB | TCoh(8x8 LF temporal err) 2.225e-3 | LF err 7.476e-3 | LF32 err 5.668e-3 | dark specks 2.25e-3 | ghost err 15.87e-3 | grad err 10.85e-3 | edge contrast 75.4% | metal PSNR 30.62
+  val  scale 3.0: PSNR noisy 20.25 -> net 34.74 dB | TCoh(8x8 LF temporal err) 2.502e-3 | LF err 9.176e-3 | LF32 err 7.082e-3 | dark specks 3.99e-3 | ghost err 18.28e-3 | grad err 11.58e-3 | edge contrast 60.9% | metal PSNR 27.91
