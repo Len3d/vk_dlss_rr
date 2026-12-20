@@ -3,9 +3,9 @@
 Vulkan path tracer with a hardware `VK_KHR_ray_query` path and a pure-compute
 SAH BVH fallback for devices without ray-tracing extensions. Self-trained
 neural denoisers include a convolutional U-Net, Transformer, and
-Transformer-SR (native learned upscaling, shipped as a 1.5 MB static-camera
-fine-tune); NVIDIA DLSS-RR and SVGF+FSR1 are available as reference paths on
-supported hardware.
+Transformer-SR (native learned upscaling, shipped as a 1.5 MB dynamic-scene
+fine-tune that is anchored to the static operating point); NVIDIA DLSS-RR and
+SVGF+FSR1 are available as reference paths on supported hardware.
 
 This repository contains only the sources, shaders, model weights, and the parts
 of the DLSS SDK that are actually needed. It does **not** include the
@@ -39,40 +39,82 @@ vk_dlss_rr/
 | --- | --- |
 | `pt/bin/denoiser.bin` (322 KB) | convolutional U-Net denoiser, loaded at runtime |
 | `pt/bin/denoiser_tf.bin` (824 KB) | Transformer denoiser, loaded at runtime |
-| `pt/bin/denoiser_tfsr.bin` (1485 KB) | Transformer-SR default: static-camera fine-tune "v4st3", display-resolution wide head |
-| `pt/bin/denoiser_tfsr_st.bin` (1485 KB) | previous default: the earlier 3000-step static fine-tune "v3st", kept for A/B |
+| `pt/bin/denoiser_tfsr.bin` (1485 KB) | Transformer-SR default: dynamic-scene fine-tune "v5anch3", display-resolution wide head |
+| `pt/bin/denoiser_tfsr_st.bin` (1485 KB) | older default: the 3000-step static fine-tune "v3st", kept for A/B |
 | `pt/bin/denoiser_tfsr_base.bin` (1485 KB) | Transformer-SR base model, wide head before any static-camera fine-tune |
-| `pt/train/ckpt_tfsr4_st3.pt` (4.5 MB) | checkpoint of the shipped Transformer-SR default: re-export the weight, re-evaluate it or resume from it |
+| `pt/train/ckpt_tfsr5_anch3.pt` (4.5 MB) | checkpoint of the shipped Transformer-SR default: re-export the weight, re-evaluate it or resume from it |
+| `pt/train/ckpt_tfsr4_st3.pt` (4.5 MB) | checkpoint of the previous default "v4st3": the warm start and the distillation anchor of the shipped one |
 | `pt/train/ckpt.pt`, `ckpt_tf*.pt`, `ckpt_tfsr*.pt` | other PyTorch checkpoints for regression and further training |
 
 `denoiser_tfsr.bin` is the default and the file the renderer loads. It is a
 380k-parameter Transformer-SR with a wide display-resolution head, exported as
-fp32 (1520608 bytes = 380152 x 4). The shipped weights are the third stage of
+fp32 (1520608 bytes = 380152 x 4). The shipped weights are the fourth stage of
 the same lineage as `denoiser_tfsr_base.bin`: a 4000-step retrain on the full
 HQ / flat / static / slow mix, a 3000-step static-camera fine-tune on top of it
-(with `--static-avg-ref`, the sequence mean as target), and a final 1000-step
-polish with a softer long-sequence weight (`chain_v4st3.py`,
-`--long-frac 0.35 --lw 3`).
+(with `--static-avg-ref`, the sequence mean as target), a 1000-step polish with
+a softer long-sequence weight (`chain_v4st3.py`,
+`--long-frac 0.35 --lw 3`), and finally a 500-step dynamic-scene fine-tune on a
+dump of animated sequences (`chain_v5anch3.py`).
 
-The earlier 3000-step fine-tune is still in the tree as
-`denoiser_tfsr_st.bin` ("v3st", the previous default). Against it the shipped
-default wins 0.2-0.9 dB on every validation set and cuts moving-sequence flicker
-by about 30%, while static flicker stays where it was:
+The dynamic stage is the one that changes behaviour, and it needs the static
+anchor to be useful. Ghosting on moving content is trained away with animated
+dumps (deforming and rigid objects, video / UV material animation, light flicker,
+environment rotation) and the anti-ghosting term of the moving-edge pixels
+(`--mw 4`), but the same gradient leaks into the static operating point: on a
+real shot the wall patch grows blotches until the 5x5 high-pass sigma is 29-46 %
+above the previous default. `--anchor-ckpt ckpt_tfsr4_st3.pt --anchor-w 4
+--anchor-band 0` solves that by running a frozen copy of the previous default
+alongside the training network through the same recurrent history and penalising
+the mean absolute difference of the two tonemapped outputs on the static items of
+every batch. The penalty is exactly zero at step 0 and touches no moving-content
+pixel, so the static level and its temporal behaviour are pinned while the
+dynamic directions stay free. With an 8 px low-pass on the anchor (band 8) the
+high band is left unconstrained and the real shot gets grainier again, which is
+why the shipped setting is the full band.
 
-| Validation set (scale) | v3st PSNR | default PSNR | v3st flicker | default flicker |
+Against the previous default "v4st3", on the dynamic sets it was fine-tuned for
+and on the static regression sets it must not damage:
+
+| Validation set (scale) | v4st3 PSNR | default PSNR | v4st3 ghost err | default ghost err |
 | --- | --- | --- | --- | --- |
-| hq long (1.5x) | 32.14 dB | 32.70 dB | 0.00058 | 0.00059 |
-| hq moving (1.0x) | 31.76 dB | 31.93 dB | 0.00079 | 0.00055 |
-| flat long (1.5x) | 40.04 dB | 40.25 dB | 0.00011 | 0.00012 |
-| flat moving (1.0x) | 35.54 dB | 36.48 dB | 0.00078 | 0.00050 |
-| cornell long (1.5x) | 39.50 dB | 40.22 dB | 0.00014 | 0.00010 |
-| slow long (1.5x) | 32.98 dB | 33.38 dB | - | - |
+| dynamic, moving content (1.0x) | 32.50 dB | 32.53 dB | 24.01e-3 | 24.12e-3 |
+| dynamic, static camera (1.0x) | 32.75 dB | **33.47 dB** | 23.81e-3 | **21.48e-3** |
+| dynamic, slow orbit (1.0x) | 25.20 dB | **27.22 dB** | 40.33e-3 | **32.70e-3** |
+| cornell animated, held out (1.0x) | 37.50 dB | 37.83 dB | 14.57e-3 | 13.94e-3 |
+| hq long static (1.5x) | 32.70 dB | 32.91 dB | 23.21e-3 | 22.63e-3 |
+| hq moving (1.0x) | 31.93 dB | 31.74 dB | 25.31e-3 | 25.88e-3 |
+| hq moving (1.5x) | 30.89 dB | 30.80 dB | 28.58e-3 | 28.90e-3 |
 
-PSNR is measured against the reference path-traced frames, flicker as the
-static-scene temporal error of the network output (lower is better); "long"
-means a long-sequence validation with the network state carried over, "moving"
-a camera-motion validation. Use `denoiser_tfsr_base.bin` when a specific scene
-wants the pre-fine-tune sharpness and the static stability does not matter.
+PSNR is measured against the reference path-traced frames, "ghost err" as the
+mean absolute error restricted to disoccluded and moving-edge pixels (lower is
+better). The gain is concentrated where it was aimed: +0.7 dB and 10 % less
+ghosting with a static camera over animated content, +2.0 dB and 19 % less
+ghosting on slow orbits, and the held-out animated cornell set moves the same
+way, while plain camera motion is a wash (+0.03 dB) and the two hq moving rows
+give back 0.1-0.2 dB.
+
+Out of distribution the gap widens. On two 768x432 dumps (bl_kitchen and
+bl_bedroom, 24 frames each, animated objects in front of a moving camera, four
+times the pixel count of anything in the training set) the same comparison reads
+27.47 -> 29.20 dB and 30.53 -> 31.54 dB, ghost error -11 % and -7 %, wide-band
+low-frequency error -25 % and -21 %:
+
+![Dynamic scenes, reference vs. both defaults](compare_dynamic_scenes.png)
+
+![Same frames at 1:1, moving objects and edges](compare_dynamic_crop.png)
+
+One number does move the wrong way and is left as it is rather than re-tuned: the
+hq static flicker metric goes from 0.00055 to 0.00165. On real frames it does not
+reproduce -- two independent launches of the same shot, 160 and 161 frames after
+warm-up, differ by 0.1923 grey levels with the previous default and 0.1349 with
+the shipped one (-30 %), and the wall grain is back to 1.106 / 1.363 / 1.495
+against 1.097 / 1.355 / 1.477 for the previous default (+0.6 % to +1.2 %). Treat
+that eval-set flicker column as unresolved, not as a regression that shows up in
+a picture.
+
+The 3000-step static fine-tune is still in the tree as `denoiser_tfsr_st.bin`
+("v3st", the default before v4st3). Use `denoiser_tfsr_base.bin` when a specific
+scene wants the pre-fine-tune sharpness and the static stability does not matter.
 
 `denoiser_tfsr_st.bin` is not selected at runtime: copy it over
 `denoiser_tfsr.bin` to compare the two fine-tunes.
@@ -89,18 +131,36 @@ are not used at runtime.
 ## Transformer-SR training
 
 `pt/train/train.py --arch tfsr` is the training entry point, `pt/train/eval_v4.py`
-evaluates a checkpoint over four validation sets (hq, flat, cornell, slow) and
-prints PSNR, temporal error and static flicker, and `pt/train/chain_v4st3.py` is
-the exact chain that produced the shipped default: fine-tune, export the weight,
-then evaluate it (`train/eval_v4st3.txt` is the log it wrote).
+evaluates a checkpoint over four static validation sets (hq, flat, cornell, slow)
+and prints PSNR, temporal error and static flicker, `pt/train/eval_dyn.py` does
+the same over the four dynamic sets (animated content with a moving camera, with
+a static camera and on a slow orbit, plus the held-out animated cornell set), and
+the two chain scripts are the exact recipes: `chain_v4st3.py` produced the static
+lineage and `chain_v5anch3.py` the shipped dynamic stage (train, export, then
+evaluate both dynamic and static sets). Their logs are `train/eval_v4st3.txt`,
+`train/eval_v5anch3.txt` and `train/eval_v5anch3_hq.txt`.
+
+Flags that the shipped weight depends on:
+
+- `--anchor-ckpt / --anchor-w / --anchor-band`: the static distillation anchor
+  described above (weight 0 turns it off, band 0 keeps the full band).
+- `--in-clamp 16`: the input clamp of the renderer's `--tfsr-clamp`; training and
+  evaluation both need it, or the network sees fireflies the weight was not
+  trained on.
+- `--save-frames <dir>`: with `--eval-only`, write the middle and last frame of
+  every validation sequence as PNG, which is how the figures above were rendered
+  from the dumps without touching the renderer.
+- a non-finite loss or gradient now skips the step instead of poisoning the
+  weights, so a single bad batch cannot turn the run into NaNs.
 
 The datasets (`data*`, `val*`, `st`, `par`, `spp`) are not part of this
-repository, so the checkpoints are the resume points. `ckpt_tfsr4_st3.pt` is
+repository, so the checkpoints are the resume points. `ckpt_tfsr5_anch3.pt` is
 shipped: it is the exact state that `denoiser_tfsr.bin` was exported from, so the
-weight can be re-exported or re-evaluated (`eval_v4.py ckpt_tfsr4_st3.pt`) without
-the training data. The intermediate checkpoints of the v4 lineage
-(`ckpt_tfsr4.pt`, `ckpt_tfsr4_st.pt`, `ckpt_tfsr4_st2.pt`) stay on the training
-machine, since they cannot be resumed without the datasets anyway.
+weight can be re-exported or re-evaluated (`eval_dyn.py ckpt_tfsr5_anch3.pt`) without
+the training data, and `ckpt_tfsr4_st3.pt` is both its warm start and its anchor.
+The intermediate checkpoints of the lineage (`ckpt_tfsr4*.pt`,
+`ckpt_tfsr5_dyn*.pt`, `ckpt_tfsr5_anch*.pt` other than the shipped one) stay on
+the training machine, since they cannot be resumed without the datasets anyway.
 
 ## Denoised vs. raw
 
@@ -112,11 +172,12 @@ with an identical camera, so the only difference is the network.
 
 ![Raw 1 spp vs. Transformer-SR](compare_tfsr_vs_raw.png)
 
-Residual RMS against a 2 px gaussian falls from 45.4 to 7.3 grey levels, about
-6.2x less high-frequency speckle, and the 8 px band drops from 53.6 to 14.8
-(3.6x). Edge silhouettes, the tile joints, the wood grain and the stone basin
-rim survive while the 1 spp noise disappears; wall texture stays slightly
-smoother than with the previous default at equal or lower residual noise.
+Residual RMS against a 2 px gaussian falls from 41.8 to 6.2 grey levels, about
+6.7x less high-frequency speckle. Edge silhouettes, the tile joints, the wood
+grain and the stone basin rim survive while the 1 spp noise disappears, and the
+wall keeps the grain level of the previous default (1.106 / 1.363 / 1.495 against
+1.097 / 1.355 / 1.477 on three wall patches) instead of the smoother and
+blotchier look the dynamic fine-tune has without the anchor.
 
 ## Requirements
 
