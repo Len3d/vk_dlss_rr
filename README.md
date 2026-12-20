@@ -131,6 +131,80 @@ The `.bin` files are inference weights exported by the training scripts and are
 read from the directory containing the executable at startup. The `.pt` files
 are not used at runtime.
 
+## Transformer-SR input format
+
+Transformer-SR is fed the same G-buffer that DLSS-RR expects, at render
+resolution, and it is recurrent: the previous output is warped with the motion
+vectors and validated against depth and normals. One noisy colour image is
+therefore not enough - the four auxiliary images below are part of the input,
+not optional hints, and they all have to describe the same frame at the same
+pixel grid.
+
+| Buffer | Format in this renderer | Resolution | Convention |
+| --- | --- | --- | --- |
+| colour (`color`) | `R16G16B16A16_SFLOAT` | render | linear radiance of a 1 spp frame, already multiplied by the auto pre-exposure; `NaN` becomes 0 and the value is clamped to 65504 |
+| diffuse albedo (`diffuse`) | `R8G8B8A8_UNORM` | render | demodulated diffuse albedo (`saturate(diffuse * tint)`), alpha 1; emitters store 0 here |
+| specular albedo (`specular`) | `R8G8B8A8_UNORM` | render | demodulated specular albedo including the coat term, alpha 1; emitters store their emission here |
+| normals + roughness (`normRgh`) | `R16G16B16A16_SFLOAT` | render | `xyz` = unit shading normal as stored in the G-buffer (no octahedral encoding), `w` = roughness in 0..1 after the coat clamp |
+| depth (`depth`) | `R32_SFLOAT` | render | forward depth `dot(P - camPos, camFwd)`, i.e. distance along the view axis, positive, sky = 1e5; not clip-space z and not reversed-Z |
+| previous depth (`expZ`) | `R32_SFLOAT` | render | the same linear depth that this surface point had in the previous frame, sky = 1e5; used to validate the warped history instead of a depth buffer that has already been overwritten |
+| motion vectors (`motion`) | `R16G16_SFLOAT` | render | 2D pixel motion in render pixels, `prev - cur`, so `cur + mv` lands on the previous frame's pixel; zero on sky |
+| jitter | 2 floats | render | sub-pixel offset in render pixels of the primary ray sample of this frame (`Halton(2, 3) - 0.5`, `8 * ceil(scale^2)` phases here); the upscaler needs it to align its taps |
+| reset flag | 1 uint | - | 0 normally, 1 on the first frame, after a resize or scale change, after a camera teleport and after a scene change; clears the history and the recurrent features |
+
+Firefly clamping is part of the input contract: with `--denoiser tfsr` the
+renderer clamps luminance to `--tfsr-clamp` (default 16) before the colour
+buffer is written, and training/evaluation use the matching `--in-clamp 16`.
+Feeding unclamped HDR to the shipped weight leaves it outside the range it was
+trained on.
+
+Render resolution follows the DLSS scale presets - `renderW = round(dispW / s)`,
+`renderH = round(dispH / s)`, with `--scale` overriding the preset:
+
+| `--mode` | 0 (DLAA) | 1 (Quality) | 2 (Balanced) | 3 (Performance) | 4 (Ultra Performance) |
+| --- | --- | --- | --- | --- | --- |
+| display / render | 1.0 | 1.5 | 1.72 | 2.0 | 3.0 |
+
+Internally `dn.hlsl:DnPrep` turns that input into two tensors, and those are
+what a re-implementation has to reproduce bit for bit (`pt/train/denoiser.py`,
+`TNetSR`, is the mirror of the shader):
+
+- 8 planes at render resolution, one value group per render pixel:
+  `(log(1+col).rgb, hist.r)`, `(hist.gb, n.x, n.y)`, `(n.z, n.w, min(depth,100)*0.1, dif.r)`,
+  `(dif.gb, spec.rg)`, `(spec.b, inBounds, depthMismatch, normalMismatch)`,
+  `(2*offset.x, 2*offset.y, saturate(|mv| * disp/render / 8), renderW/dispW)`,
+  then the two warped recurrent feature planes `fA` and `fB`.
+- 8 planes at display resolution for the head, built from the display pixel's
+  nearest jittered render sample with the same packing plus the warped history
+  at display resolution.
+- Output: 6 planes at display resolution (KPN kernel weights) resolved against
+  the display-resolution colour guides, written as `rgba16f`.
+
+Notes for a host that supplies this data:
+
+- The auxiliary images must be this frame's values at the same jitter, with no
+  TAA blur and no reprojection applied to them; the warping happens inside the
+  denoiser. Sampling them from a history-accumulated G-buffer shows up as
+  ghosting on moving edges.
+- The history is kept at display resolution and warped with the same motion
+  vectors, so the vectors have to be a forward (`prev - cur`) mapping between
+  consecutive frames - skipping or reordering frames desyncs them.
+- The encoder halves the resolution three times with ceil division, so the
+  working set is `renderW / 8`; frames smaller than 8 px collapse into one
+  octave but still run.
+- `VK_KHR_cooperative_matrix` is not required: without it the same weights run
+  through the fp32 planar kernels instead of the Tensor Core fp16/int8 ones, and
+  the input format is identical for both.
+- `--denoiser tfsr` needs `denoiser_tfsr.bin` next to the executable; without it
+  the renderer prints `denoiser_tfsr.bin not found - using the ... denoiser
+  instead` and falls back instead of failing.
+- The eight buffers above are exactly what `--dump` / `--dump-verify` write per
+  frame (8 bytes of jitter, then `color` rgba16f, `diffuse` rgba8, `specular`
+  rgba8, `normRgh` rgba16f, `depth` r32f, `motion` rg16f, `expZ` r32f), so a
+  host port can be validated against a dump pixel by pixel without a picture
+  comparison. `--dump-verify` adds the display-resolution `rgba16f` output of the
+  same weights as `_dn.bin`.
+
 ## Transformer-SR training
 
 `pt/train/train.py --arch tfsr` is the training entry point, `pt/train/eval_v4.py`
