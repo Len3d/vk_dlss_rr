@@ -1608,7 +1608,10 @@ public:
         Params P = {};
         P.viewProj = vp; P.prevViewProj = havePrev ? prevVP : vp;
         P.camPos = camPos; P.tanHalfFov = tanf(fovY * 0.5f); XMStoreFloat3(&P.camRight, r); P.aspect = aspect; XMStoreFloat3(&P.camUp, u); P.frame = frameIdx; P.camFwd = fwd; P.exposure = exposure;
-        P.jitter[0] = jx; P.jitter[1] = jy; P.renderW = renderW; P.renderH = renderH; P.dispW = g_dispW; P.dispH = g_dispH; P.maxBounces = bounces; P.tonemapSrc = (mode >= 0 && !noDn) ? 1 : 0;
+        // The tonemap may read the denoiser output only on frames that actually ran the denoiser. A raw dump (g_skipDn, the 1-spp pass of
+        // the dump loop and the shot/test helpers) leaves `dlssOut` untouched, so presenting it showed uninitialized memory as large
+        // saturated colour blocks. Those frames tonemap the raw render-resolution colour instead (bilinear upscale).
+        P.jitter[0] = jx; P.jitter[1] = jy; P.renderW = renderW; P.renderH = renderH; P.dispW = g_dispW; P.dispH = g_dispH; P.maxBounces = bounces; P.tonemapSrc = (mode >= 0 && !noDn && !g_skipDn) ? 1 : 0;
         P.spp = g_spp; P.ditherOn = g_dither ? 1 : 0; P.clampMax = (useTfSR && !g_skipDn) ? std::min(g_clampMax, g_tfsrClamp) : g_clampMax; P.nOpaque = scene.nOpaque;
         P.numLights = (uint32_t)scene.lights.size(); P.envOn = scene.env.w ? 1 : 0; P.envW = scene.env.w; P.envH = scene.env.h;
         P.envCos = cosf(XMConvertToRadians(g_envRot + AnimEnvRot(anim, animT))); P.envSin = sinf(XMConvertToRadians(g_envRot + AnimEnvRot(anim, animT))); P.envScale = scene.envScale * AnimEnvScale(anim, animT); P.preExposure = preExp;
