@@ -32,10 +32,13 @@ struct Vertex { float p[3]; float n[3]; float uv[2]; };
 struct Mat {
     float base[3]; float metal; float emis[3]; float rough; float checker; int32_t texBase, texMR, texNrm; int32_t texEmis; uint32_t alphaMode; float alphaCutoff; float normalScale;
     float transmission, ior, coat, coatRough; float sigma[3]; uint32_t flags;
+    // animation (anim.h): uv' = uvM * uv + uvOff when flags & kMatUvXform; video: procedural animated pattern id (0 = none) at time videoT,
+    // multiplied into the base colour (kMatVideoBase) and/or the emission (kMatVideoEmis)
+    float uvM[4]; float uvOff[2]; uint32_t video; float videoT;
 };
-static_assert(sizeof(Vertex) == 32 && sizeof(Mat) == 96, "GPU layout");
+static_assert(sizeof(Vertex) == 32 && sizeof(Mat) == 128, "GPU layout");
 enum { kAlphaOpaque = 0, kAlphaMask = 1, kAlphaInvisible = 2, kAlphaCoverage = 3 };  // coverage: constant opacity alphaCutoff, stochastic
-enum { kMatThin = 1 };
+enum { kMatThin = 1, kMatUvXform = 2, kMatVideoEmis = 4, kMatVideoBase = 8 };
 enum TexKind { kTexBase, kTexMR, kTexNormal, kTexEmis };
 
 struct TexImage { uint32_t w = 0, h = 0; bool srgb = true; std::vector<std::vector<uint8_t>> mips; float avgLum = 1; bool cutout = false; };
@@ -142,7 +145,7 @@ static int AddTextureMem(SceneData& s, const std::string& key0, const uint8_t* d
     return FinishTexture(s, key, std::move(px), w, h, n, kind);
 }
 
-static Mat DefaultMat() { Mat m = {}; m.base[0] = m.base[1] = m.base[2] = 0.7f; m.rough = 0.7f; m.texBase = m.texMR = m.texNrm = m.texEmis = -1; m.alphaCutoff = 0.5f; m.normalScale = 1; m.ior = 1.5f; return m; }
+static Mat DefaultMat() { Mat m = {}; m.base[0] = m.base[1] = m.base[2] = 0.7f; m.rough = 0.7f; m.texBase = m.texMR = m.texNrm = m.texEmis = -1; m.alphaCutoff = 0.5f; m.normalScale = 1; m.ior = 1.5f; m.uvM[0] = m.uvM[3] = 1; return m; }
 
 // ---------------------------------------------------------------- built-in geometry helpers
 static void AddQuad(SceneData& s, XMFLOAT3 a, XMFLOAT3 b, XMFLOAT3 c, XMFLOAT3 d, XMFLOAT3 n, uint32_t m, float tile = 0) {
@@ -448,6 +451,7 @@ static bool LoadEnv(EnvMap& e, const std::string& path) {
 }
 
 // ---------------------------------------------------------------- finalize: drop invisible triangles, opaque-first ordering, light list
+static void BuildLights(SceneData& s, bool verbose = true);
 static void Finalize(SceneData& s) {
     size_t nt = s.tm.size(); std::vector<uint32_t> op, ms;
     for (size_t t = 0; t < nt; ++t) {
@@ -457,7 +461,17 @@ static void Finalize(SceneData& s) {
     }
     std::vector<uint32_t> ni, nm; ni.reserve((op.size() + ms.size()) * 3);
     for (auto* L : { &op, &ms }) for (uint32_t t : *L) { ni.push_back(s.i[3 * t]); ni.push_back(s.i[3 * t + 1]); ni.push_back(s.i[3 * t + 2]); nm.push_back(s.tm[t]); }
-    s.i.swap(ni); s.tm.swap(nm); s.nOpaque = (uint32_t)op.size(); nt = s.tm.size();
+    s.i.swap(ni); s.tm.swap(nm); s.nOpaque = (uint32_t)op.size();
+    BuildLights(s);
+    Bounds(s, 0, s.bmin, s.bmax);
+    printf("Scene '%s': %zu verts, %zu tris (%zu alpha-tested), %zu materials, %zu textures, %zu emissive tris, env %s, bounds (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n",
+        s.name.c_str(), s.v.size(), s.tm.size(), ms.size(), s.mats.size(), s.tex.size(), s.lights.size(), s.env.w ? fs::path(s.env.path).filename().string().c_str() : "none",
+        s.bmin.x, s.bmin.y, s.bmin.z, s.bmax.x, s.bmax.y, s.bmax.z);
+}
+// triInfo (material, light-selection pdf per unit area) and the emissive-triangle CDF for the current triangle list (re-run after
+// dynamic geometry is appended: anim.h)
+static void BuildLights(SceneData& s, bool verbose) {
+    const size_t nt = s.tm.size();
     s.triInfo.assign(nt * 2, 0); s.lights.clear();
     std::vector<double> pw; std::vector<float> area; double tot = 0;
     for (size_t t = 0; t < nt; ++t) {
@@ -490,14 +504,10 @@ static void Finalize(SceneData& s) {
         float pdfA = (float)(pw[k] / tot / area[k]); memcpy(&s.triInfo[2 * s.lights[k].tri + 1], &pdfA, 4);
     }
     if (!s.lights.empty()) s.lights.back().cdf = 1.0f;
-    {
+    if (verbose) {
         std::map<uint32_t, size_t> cnt; for (auto& L : s.lights) cnt[s.tm[L.tri]]++; int shown = 0;
         for (auto& [mi, c] : cnt) { if (shown++ >= 6) break; const Mat& m = s.mats[mi]; printf("  emissive mat %u: %zu tris, Ke (%.3g %.3g %.3g) texEmis %d\n", mi, c, m.emis[0], m.emis[1], m.emis[2], m.texEmis); }
     }
-    Bounds(s, 0, s.bmin, s.bmax);
-    printf("Scene '%s': %zu verts, %zu tris (%zu alpha-tested), %zu materials, %zu textures, %zu emissive tris, env %s, bounds (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n",
-        s.name.c_str(), s.v.size(), nt, ms.size(), s.mats.size(), s.tex.size(), s.lights.size(), s.env.w ? fs::path(s.env.path).filename().string().c_str() : "none",
-        s.bmin.x, s.bmin.y, s.bmin.z, s.bmax.x, s.bmax.y, s.bmax.z);
 }
 
 // ---------------------------------------------------------------- CPU BVH (camera placement, collision)

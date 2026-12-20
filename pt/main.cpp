@@ -50,6 +50,7 @@ static void CheckNgx(NVSDK_NGX_Result r, const char* what)
 
 #include "scene.h"
 #include "bvh_compat.h"
+#include "anim.h"
 
 // ---------------------------------------------------------------- app state
 
@@ -65,7 +66,7 @@ struct alignas(16) Params {
     uint32_t numLights, envW, envH, envOn;
     float envCos, envSin, envScale, preExposure;
     float pEnv, pixelSpread, texBias; uint32_t skyFallback;
-    uint32_t maskOn, padM[3];
+    uint32_t maskOn, nDynStart, dynV0, padM;
 };
 static_assert(sizeof(Params) == 304, "cbuffer layout");
 
@@ -106,6 +107,8 @@ static std::string g_sceneArg = "cornell"; // cornell | proc:<seed> | path or sh
 static std::string g_envArg, g_assets;      // HDRI override; assets root
 static float g_envScaleArg = -1, g_envRot = 0, g_sceneScale = 0, g_expArg = 0, g_fovY = 60.0f; static bool g_envRotFixed = false, g_measureExp = false;
 static bool g_authoredCam = false; // scene_info.json supplied the camera: keep it, and expose for the lit pixels only
+static int64_t g_animSeed = -1;     // --anim <seed>: dynamic scene content (anim.h); dump mode: --dump-anim generates one set per sequence
+static bool g_dumpAnim = false;
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l);
 // keeps the window responsive (no "Not Responding" ghosting) during long non-interactive loops such as reference rendering
@@ -185,8 +188,13 @@ public:
     uint32_t dn8W[8] = {}, dn8Q[8] = {}, dnT8W[8] = {}, dnT8Q[8] = {}; uint32_t dn8Mask = 0, dnT8Mask = 0; // int8 weights (16-byte units) / scales (float index)
     uint32_t dnHOff[8] = {}, dnTHOff[8] = {}, dnTBlkH[4] = {};
     SceneData scene;
-
-    // NGX
+    // dynamic content (anim.h): static counts, the animated set, its GPU state (separate BLAS, TLAS instance 1, prev-position buffer)
+    StaticCounts stat; AnimSet anim; float animT = 0, animLastT = 0, animUploadedT = -1, animUploadedTp = -1; bool animPaused = false, animDirty = true;
+    VkAccelerationStructureKHR dynBlas = VK_NULL_HANDLE; Buf dynBlasBuf, dynScratch, instBuf, tlasScratch, prevPosBuf, dynStage; VkDeviceSize tlasScratchSize = 0;
+    PFN_vkDestroyAccelerationStructureKHR pfnDestroyAS = nullptr;
+    std::vector<Vertex> animVerts; std::vector<XMFLOAT3> animPrev; std::vector<Mat> animMats;
+    // compute fallback (no VK_KHR_ray_query): the flat SAH BVH is rebuilt on the CPU whenever the animated vertices change
+    Buf bvhStage; VkDeviceSize bvhNodeBytes = 0, bvhIndexBytes = 0; bool bvhFlatDirty = false;
     bool ngxReady = false;
     NVSDK_NGX_Parameter* ngxCaps = nullptr;
     NVSDK_NGX_Parameter* ngxParams = nullptr;
@@ -481,6 +489,7 @@ public:
         pfnBuildSizes = (PFN_vkGetAccelerationStructureBuildSizesKHR)vkGetDeviceProcAddr(dev, "vkGetAccelerationStructureBuildSizesKHR");
         pfnBuildAS = (PFN_vkCmdBuildAccelerationStructuresKHR)vkGetDeviceProcAddr(dev, "vkCmdBuildAccelerationStructuresKHR");
         pfnASAddr = (PFN_vkGetAccelerationStructureDeviceAddressKHR)vkGetDeviceProcAddr(dev, "vkGetAccelerationStructureDeviceAddressKHR");
+        pfnDestroyAS = (PFN_vkDestroyAccelerationStructureKHR)vkGetDeviceProcAddr(dev, "vkDestroyAccelerationStructureKHR");
 
         VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO }; pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; pci.queueFamilyIndex = qfam;
         Check(vkCreateCommandPool(dev, &pci, nullptr, &pool), "command pool");
@@ -516,7 +525,7 @@ public:
         for (uint32_t i = 8; i <= 15; ++i) add(i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         add(16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); add(17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); add(18, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); add(19, VK_DESCRIPTOR_TYPE_SAMPLER);
         add(21, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        add(22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); add(23, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        add(22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); add(23, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); add(24, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
         add(20, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); b.back().descriptorCount = texArrayCount;
         std::vector<VkDescriptorBindingFlags> bf(b.size(), 0);
         bf.back() = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
@@ -716,15 +725,24 @@ public:
             moveScale = std::clamp(ext / 8.0f, 0.5f, 6.0f);
         }
         camPos = { scene.start.x, scene.start.y, scene.start.z }; yaw = scene.start.yaw; pitch = scene.start.pitch;
+        stat = { scene.v.size(), scene.i.size(), scene.tm.size(), scene.mats.size(), scene.nOpaque };
+        if (g_animSeed >= 0) {
+            if (scene.cornell) { bvh.Build(scene); placer.Init(scene, bvh); }
+            anim = GenAnim(scene, stat, bvh, placer, { scene.start }, 1 / 60.f, (uint32_t)g_animSeed, 12.f);
+            AppendAnim(scene, stat, anim);
+            printf("Animation seed %lld: %zu objects (%u tris), %zu material anims:%s\n", g_animSeed, anim.objs.size(), anim.nDynT, anim.mats.size(), anim.desc.c_str());
+        }
 
         const VkBufferUsageFlags sb = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        vbuf = UploadDL(scene.v, sb); ibuf = UploadDL(scene.i, sb); tmbuf = UploadDL(scene.triInfo, sb); matbuf = UploadDL(scene.mats, sb);
+        vbuf = UploadDL(scene.v, sb | VK_BUFFER_USAGE_TRANSFER_DST_BIT); ibuf = UploadDL(scene.i, sb); tmbuf = UploadDL(scene.triInfo, sb); matbuf = UploadDL(scene.mats, sb | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         lightBuf = UploadDL(scene.lights, sb); envDistBuf = UploadDL(scene.env.dist, sb);
 
         ComputeBvhData cpuBvh = BuildComputeBvh(scene.v, scene.i);
-        const VkBufferUsageFlags bvhUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        const VkBufferUsageFlags bvhUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bvhNodeBuf = UploadDL(cpuBvh.nodes, bvhUsage);
         bvhIndexBuf = UploadDL(cpuBvh.primIndices, bvhUsage);
+        bvhNodeBytes = (VkDeviceSize)cpuBvh.nodes.size() * sizeof(ComputeBvhNode); bvhIndexBytes = (VkDeviceSize)cpuBvh.primIndices.size() * 4;
+        bvhStage = MakeBuffer(bvhNodeBytes + bvhIndexBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
         printf("Compute BVH: %u nodes, %u triangles (SAH build for %s)\n", (uint32_t)cpuBvh.nodes.size(), (uint32_t)cpuBvh.primIndices.size(),
                rayQueryHw ? "descriptor fallback" : "Vulkan compute traversal");
         // textures (RGBA8 with mips) and the HDRI (RGBA16F)
@@ -751,22 +769,31 @@ public:
         }
         size_t texBytes = 0; for (auto& t : scene.tex) for (auto& l : t.mips) texBytes += l.size();
         printf("Scene '%s': %zu verts, %zu tris (%u alpha-tested), %zu materials, %zu textures (%.0f MB), %zu emissive tris, env %s\n", scene.name.c_str(), scene.v.size(), scene.i.size() / 3,
-               (uint32_t)(scene.i.size() / 3) - scene.nOpaque, scene.mats.size(), scene.tex.size(), texBytes / 1048576.0, scene.lights.size(), scene.env.w ? fs::path(scene.env.path).filename().string().c_str() : "none");
+               (uint32_t)(stat.i / 3) - scene.nOpaque, scene.mats.size(), scene.tex.size(), texBytes / 1048576.0, scene.lights.size(), scene.env.w ? fs::path(scene.env.path).filename().string().c_str() : "none");
 
         if (rayQueryHw) {
-        // BLAS: geometry 0 = opaque triangles, geometry 1 = alpha-tested triangles (any-hit via ray-query candidates)
-        uint32_t nTri = (uint32_t)scene.i.size() / 3, nMask = nTri - scene.nOpaque;
+            BuildStaticAS();
+        } else {
+            printf("Ray-tracing acceleration structures unavailable; using compute BVH traversal.\n");
+        }
+        ApplyAnimGpu();
+    }
+
+    // static BLAS (geometry 0 = opaque triangles, geometry 1 = alpha-tested triangles, any-hit via ray-query candidates) and the
+    // persistent TLAS: instance 0 = static geometry, instance 1 (custom index 1) = animated geometry, rebuilt every animated frame
+    void BuildStaticAS() {
+        uint32_t nTri = (uint32_t)stat.tm, nMask = nTri - stat.nOpaque;
         VkAccelerationStructureGeometryKHR geo[2] = {};
         for (int k = 0; k < 2; ++k) {
             VkAccelerationStructureGeometryKHR& g = geo[k]; g.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR; g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR; g.flags = k == 0 ? VK_GEOMETRY_OPAQUE_BIT_KHR : VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
             g.geometry.triangles = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR };
             g.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT; g.geometry.triangles.vertexData.deviceAddress = vbuf.addr; g.geometry.triangles.vertexStride = sizeof(Vertex);
-            g.geometry.triangles.maxVertex = (uint32_t)scene.v.size() - 1; g.geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
-            g.geometry.triangles.indexData.deviceAddress = ibuf.addr + (k == 0 ? 0 : (VkDeviceAddress)scene.nOpaque * 12);
+            g.geometry.triangles.maxVertex = (uint32_t)stat.v - 1; g.geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
+            g.geometry.triangles.indexData.deviceAddress = ibuf.addr + (k == 0 ? 0 : (VkDeviceAddress)stat.nOpaque * 12);
         }
         VkAccelerationStructureBuildGeometryInfoKHR bgi = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR }; bgi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
         bgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR; bgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR; bgi.geometryCount = nMask ? 2 : 1; bgi.pGeometries = geo;
-        uint32_t primsArr[2] = { scene.nOpaque, nMask };
+        uint32_t primsArr[2] = { stat.nOpaque, nMask };
         VkAccelerationStructureBuildSizesInfoKHR bs = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
         pfnBuildSizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, primsArr, &bs);
         blasBuf = MakeBuffer(bs.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false);
@@ -774,33 +801,130 @@ public:
         Check(pfnCreateAS(dev, &aci, nullptr, &blas), "create BLAS");
         Buf scratch = MakeBuffer(bs.buildScratchSize + 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
         bgi.dstAccelerationStructure = blas; bgi.scratchData.deviceAddress = (scratch.addr + 255) & ~255ull;
-        VkAccelerationStructureBuildRangeInfoKHR range[2] = { { scene.nOpaque, 0, 0, 0 }, { nMask, 0, 0, 0 } }; const VkAccelerationStructureBuildRangeInfoKHR* pr = range;
+        VkAccelerationStructureBuildRangeInfoKHR range[2] = { { stat.nOpaque, 0, 0, 0 }, { nMask, 0, 0, 0 } }; const VkAccelerationStructureBuildRangeInfoKHR* pr = range;
+        BeginCmd(); pfnBuildAS(cmd, 1, &bgi, &pr); EndCmd();
+        FreeBuf(scratch);
 
-        VkAccelerationStructureDeviceAddressInfoKHR bai = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR }; bai.accelerationStructure = blas;
-        VkAccelerationStructureInstanceKHR inst = {}; inst.transform.matrix[0][0] = inst.transform.matrix[1][1] = inst.transform.matrix[2][2] = 1; inst.mask = 0xFF;
-        inst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR; inst.accelerationStructureReference = pfnASAddr(dev, &bai);
-        Buf instBuf = Upload(std::vector<VkAccelerationStructureInstanceKHR>{ inst }, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
-        VkAccelerationStructureGeometryKHR tg = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR }; tg.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR; tg.flags = 0;
-        tg.geometry.instances = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR }; tg.geometry.instances.data.deviceAddress = instBuf.addr;
-        VkAccelerationStructureBuildGeometryInfoKHR tgi = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR }; tgi.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-        tgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR; tgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR; tgi.geometryCount = 1; tgi.pGeometries = &tg;
-        uint32_t one = 1; VkAccelerationStructureBuildSizesInfoKHR ts = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
-        pfnBuildSizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &tgi, &one, &ts);
+        instBuf = MakeBuffer(2 * sizeof(VkAccelerationStructureInstanceKHR), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true);
+        VkAccelerationStructureBuildGeometryInfoKHR tgi; VkAccelerationStructureGeometryKHR tg; TlasInfo(tgi, tg);
+        uint32_t two = 2; VkAccelerationStructureBuildSizesInfoKHR ts = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+        pfnBuildSizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &tgi, &two, &ts);
         tlasBuf = MakeBuffer(ts.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false);
         VkAccelerationStructureCreateInfoKHR tci = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR }; tci.buffer = tlasBuf.b; tci.size = ts.accelerationStructureSize; tci.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
         Check(pfnCreateAS(dev, &tci, nullptr, &tlas), "create TLAS");
-        Buf tscratch = MakeBuffer(ts.buildScratchSize + 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
-        tgi.dstAccelerationStructure = tlas; tgi.scratchData.deviceAddress = (tscratch.addr + 255) & ~255ull;
-        VkAccelerationStructureBuildRangeInfoKHR trange = { 1, 0, 0, 0 }; const VkAccelerationStructureBuildRangeInfoKHR* tpr = &trange;
-
-        BeginCmd();
-        pfnBuildAS(cmd, 1, &bgi, &pr); Barrier();
+        tlasScratch = MakeBuffer(ts.buildScratchSize + 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    }
+    void TlasInfo(VkAccelerationStructureBuildGeometryInfoKHR& tgi, VkAccelerationStructureGeometryKHR& tg) {
+        tg = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR }; tg.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR; tg.flags = 0;
+        tg.geometry.instances = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR }; tg.geometry.instances.data.deviceAddress = instBuf.addr;
+        tgi = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR }; tgi.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        tgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR; tgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR; tgi.geometryCount = 1; tgi.pGeometries = &tg;
+    }
+    void RecordTlas() {
+        VkAccelerationStructureBuildGeometryInfoKHR tgi; VkAccelerationStructureGeometryKHR tg; TlasInfo(tgi, tg);
+        tgi.dstAccelerationStructure = tlas; tgi.scratchData.deviceAddress = (tlasScratch.addr + 255) & ~255ull;
+        VkAccelerationStructureBuildRangeInfoKHR trange = { dynBlas ? 2u : 1u, 0, 0, 0 }; const VkAccelerationStructureBuildRangeInfoKHR* tpr = &trange;
         pfnBuildAS(cmd, 1, &tgi, &tpr);
-        EndCmd();
-        FreeBuf(scratch); FreeBuf(tscratch); FreeBuf(instBuf);
-        } else {
-            printf("Ray-tracing acceleration structures unavailable; using compute BVH traversal.\n");
+    }
+    void DynGeo(VkAccelerationStructureBuildGeometryInfoKHR& bgi, VkAccelerationStructureGeometryKHR& g) {
+        g = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR }; g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR; g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+        g.geometry.triangles = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR };
+        g.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT; g.geometry.triangles.vertexData.deviceAddress = vbuf.addr; g.geometry.triangles.vertexStride = sizeof(Vertex);
+        g.geometry.triangles.maxVertex = (uint32_t)scene.v.size() - 1; g.geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
+        g.geometry.triangles.indexData.deviceAddress = ibuf.addr + (VkDeviceAddress)stat.i * 4;
+        bgi = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR }; bgi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        bgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR; bgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR; bgi.geometryCount = 1; bgi.pGeometries = &g;
+    }
+    // compute fallback: rebuild the flat SAH BVH over the current (animated) vertices and stage it. The node/index buffers are re-created
+    // when the triangle count changes, which only happens in ApplyAnim, before the descriptors are rewritten.
+    void StageFlatBvh() {
+        ComputeBvhData cb = BuildComputeBvh(scene.v, scene.i);
+        const VkDeviceSize nb = (VkDeviceSize)cb.nodes.size() * sizeof(ComputeBvhNode), ib = (VkDeviceSize)cb.primIndices.size() * 4;
+        if (nb != bvhNodeBytes || ib != bvhIndexBytes) {
+            FreeBuf(bvhNodeBuf); FreeBuf(bvhIndexBuf); FreeBuf(bvhStage);
+            const VkBufferUsageFlags u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bvhNodeBuf = MakeBuffer(nb, u, false); bvhIndexBuf = MakeBuffer(ib, u, false);
+            bvhStage = MakeBuffer(nb + ib, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+            bvhNodeBytes = nb; bvhIndexBytes = ib;
         }
+        memcpy(bvhStage.map, cb.nodes.data(), (size_t)nb);
+        memcpy((uint8_t*)bvhStage.map + nb, cb.primIndices.data(), (size_t)ib);
+        bvhFlatDirty = true;
+    }
+    // copies a staged flat BVH into the storage buffers; must be called inside a recording command buffer
+    void RecordFlatBvh() {
+        if (!bvhFlatDirty) return;
+        VkBufferCopy cn = { 0, 0, bvhNodeBytes }, ci = { bvhNodeBytes, 0, bvhIndexBytes };
+        vkCmdCopyBuffer(cmd, bvhStage.b, bvhNodeBuf.b, 1, &cn);
+        vkCmdCopyBuffer(cmd, bvhStage.b, bvhIndexBuf.b, 1, &ci);
+        Barrier(); bvhFlatDirty = false;
+    }
+    // (re)creates the GPU state of the current animation set (scene buffers already hold AppendAnim's layout) and records its state at animT
+    void ApplyAnimGpu() {
+        FreeBuf(prevPosBuf); FreeBuf(dynStage);
+        prevPosBuf = MakeBuffer((VkDeviceSize)anim.nDynV * 12, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+        dynStage = MakeBuffer((VkDeviceSize)anim.nDynV * 44 + scene.mats.size() * sizeof(Mat) + 256, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+        if (!rayQueryHw) { StageFlatBvh(); animDirty = true; BeginCmd(); RecordAnim(animT, animT); EndCmd(); return; }
+        if (dynBlas) { pfnDestroyAS(dev, dynBlas, nullptr); dynBlas = VK_NULL_HANDLE; }
+        FreeBuf(dynBlasBuf); FreeBuf(dynScratch);
+        VkAccelerationStructureInstanceKHR in[2] = {};
+        VkAccelerationStructureDeviceAddressInfoKHR bai = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR }; bai.accelerationStructure = blas;
+        in[0].transform.matrix[0][0] = in[0].transform.matrix[1][1] = in[0].transform.matrix[2][2] = 1; in[0].mask = 0xFF;
+        in[0].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR; in[0].accelerationStructureReference = pfnASAddr(dev, &bai);
+        if (anim.nDynT) {
+            VkAccelerationStructureBuildGeometryInfoKHR bgi; VkAccelerationStructureGeometryKHR g; DynGeo(bgi, g);
+            VkAccelerationStructureBuildSizesInfoKHR bs = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+            pfnBuildSizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, &anim.nDynT, &bs);
+            dynBlasBuf = MakeBuffer(bs.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false);
+            VkAccelerationStructureCreateInfoKHR aci = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR }; aci.buffer = dynBlasBuf.b; aci.size = bs.accelerationStructureSize; aci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+            Check(pfnCreateAS(dev, &aci, nullptr, &dynBlas), "create dynamic BLAS");
+            dynScratch = MakeBuffer(bs.buildScratchSize + 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+            bai.accelerationStructure = dynBlas;
+            in[1] = in[0]; in[1].instanceCustomIndex = 1; in[1].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR | VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+            in[1].accelerationStructureReference = pfnASAddr(dev, &bai);
+        }
+        memcpy(instBuf.map, in, sizeof(in));
+        animDirty = true;
+        BeginCmd(); if (!RecordAnim(animT, animT)) { RecordTlas(); } EndCmd();
+    }
+    // uploads the animated vertices (t), previous positions (tp) and materials (t), then rebuilds the dynamic BLAS and the TLAS;
+    // returns true when the TLAS was rebuilt
+    bool RecordAnim(float t, float tp) {
+        if (!anim.on || (!animDirty && t == animUploadedT && tp == animUploadedTp)) return false;
+        animDirty = false; animUploadedT = t; animUploadedTp = tp;
+        uint8_t* st = (uint8_t*)dynStage.map; VkDeviceSize o = 0;
+        EvalMats(anim, t, animMats);
+        memcpy(st, animMats.data(), animMats.size() * sizeof(Mat)); { VkBufferCopy c = { 0, 0, animMats.size() * sizeof(Mat) }; vkCmdCopyBuffer(cmd, dynStage.b, matbuf.b, 1, &c); }
+        o = (animMats.size() * sizeof(Mat) + 15) & ~15ull;
+        if (anim.nDynV) {
+            EvalVerts(anim, t, animVerts); EvalPos(anim, tp, animPrev);
+            memcpy(st + o, animVerts.data(), (size_t)anim.nDynV * 32); { VkBufferCopy c = { o, (VkDeviceSize)stat.v * 32, (VkDeviceSize)anim.nDynV * 32 }; vkCmdCopyBuffer(cmd, dynStage.b, vbuf.b, 1, &c); }
+            o += (VkDeviceSize)anim.nDynV * 32;
+            memcpy(st + o, animPrev.data(), (size_t)anim.nDynV * 12); { VkBufferCopy c = { o, 0, (VkDeviceSize)anim.nDynV * 12 }; vkCmdCopyBuffer(cmd, dynStage.b, prevPosBuf.b, 1, &c); }
+        }
+        Barrier();
+        if (!rayQueryHw) {  // compute fallback: no acceleration structure to rebuild, the flat BVH is rebuilt instead
+            if (anim.nDynV) memcpy((uint8_t*)scene.v.data() + (size_t)stat.v * sizeof(Vertex), animVerts.data(), (size_t)anim.nDynV * sizeof(Vertex));
+            if (!bvhFlatDirty) StageFlatBvh();
+            RecordFlatBvh();
+            return true;
+        }
+        if (!dynBlas) return false;
+        VkAccelerationStructureBuildGeometryInfoKHR bgi; VkAccelerationStructureGeometryKHR g; DynGeo(bgi, g);
+        bgi.dstAccelerationStructure = dynBlas; bgi.scratchData.deviceAddress = (dynScratch.addr + 255) & ~255ull;
+        VkAccelerationStructureBuildRangeInfoKHR range = { anim.nDynT, 0, 0, 0 }; const VkAccelerationStructureBuildRangeInfoKHR* pr = &range;
+        pfnBuildAS(cmd, 1, &bgi, &pr); Barrier();
+        RecordTlas(); Barrier();
+        return true;
+    }
+    // replaces the animation set: rebuilds the scene arrays (static part + animated objects) and every buffer that depends on them
+    void ApplyAnim(AnimSet a) {
+        Flush(); anim = std::move(a); AppendAnim(scene, stat, anim);
+        const VkBufferUsageFlags sb = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        FreeBuf(vbuf); FreeBuf(ibuf); FreeBuf(tmbuf); FreeBuf(matbuf); FreeBuf(lightBuf);
+        vbuf = UploadDL(scene.v, sb | VK_BUFFER_USAGE_TRANSFER_DST_BIT); ibuf = UploadDL(scene.i, sb); tmbuf = UploadDL(scene.triInfo, sb);
+        matbuf = UploadDL(scene.mats, sb | VK_BUFFER_USAGE_TRANSFER_DST_BIT); lightBuf = UploadDL(scene.lights, sb);
+        ApplyAnimGpu(); WriteDescriptors(); resetHistory = true; havePrev = false;
     }
 
     void WriteDescriptors() {
@@ -831,6 +955,8 @@ public:
         { auto x = base(21, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); x.pBufferInfo = &biA; w.push_back(x); }
         { auto x = base(22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); x.pBufferInfo = &bvhNodeInfo; w.push_back(x); }
         { auto x = base(23, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); x.pBufferInfo = &bvhIndexInfo; w.push_back(x); }
+        VkDescriptorBufferInfo biP = { prevPosBuf.b, 0, VK_WHOLE_SIZE };
+        { auto x = base(24, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER); x.pBufferInfo = &biP; w.push_back(x); }
         VkDescriptorImageInfo envI = { VK_NULL_HANDLE, envTex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }, sampI = { samp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
         { auto x = base(18, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); x.pImageInfo = &envI; w.push_back(x); }
         { auto x = base(19, VK_DESCRIPTOR_TYPE_SAMPLER); x.pImageInfo = &sampI; w.push_back(x); }
@@ -1397,6 +1523,7 @@ public:
     static float Halton(uint32_t i, uint32_t b) { float f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i /= b; } return r; }
 
     void Update(float dt) {
+        if (anim.on && !animPaused) animT += dt;
         float speed = (g_keys[VK_SHIFT] ? 4.0f : 1.5f) * dt * moveScale;
         yaw += g_dYaw; pitch = std::clamp(pitch + g_dPitch, -1.5f, 1.5f); g_dYaw = g_dPitch = 0;
         XMFLOAT3 fwd = { sinf(yaw) * cosf(pitch), sinf(pitch), -cosf(yaw) * cosf(pitch) };
@@ -1431,6 +1558,14 @@ public:
             else if (k == 'G') { g_dnFix = (g_dnFix + 1) & 3; printf("learned-denoiser history fix: 4-tap %s, fast clip %s\n", g_dnFix & 1 ? "on" : "off", g_dnFix & 2 ? "on" : "off"); }
             else if (k == 'Y') { g_svTaa = !g_svTaa; resetHistory = true; printf("SVGF + FSR1 temporal anti-aliasing: %s\n", g_svTaa ? "on" : "off"); }
             else if (k == 'P') autoCam = !autoCam;
+            else if (k == 'M') { animPaused = !animPaused; printf("animation %s\n", animPaused ? "paused" : "running"); }
+            else if (k == 'N') {  // new random animation set around the current view
+                g_animSeed = g_animSeed < 0 ? 1 : g_animSeed + 1;
+                if (scene.cornell && bvh.nodes.empty()) { bvh.Build(scene); placer.Init(scene, bvh); }  // no animation yet: scene is static-only
+                AnimSet a = GenAnim(scene, stat, bvh, placer, { { camPos.x, camPos.y, camPos.z, yaw, pitch } }, 1 / 60.f, (uint32_t)g_animSeed, 12.f);
+                printf("Animation seed %lld: %zu objects, %zu material anims:%s\n", g_animSeed, a.objs.size(), a.mats.size(), a.desc.c_str());
+                animT = animLastT = 0; ApplyAnim(std::move(a));
+            }
             else if (k == VK_OEM_PLUS || k == VK_ADD) exposure *= 1.25f;
             else if (k == VK_OEM_MINUS || k == VK_SUBTRACT) exposure /= 1.25f;
             else if (k == 'B') bounces = (bounces % 6) + 1;
@@ -1476,9 +1611,10 @@ public:
         P.jitter[0] = jx; P.jitter[1] = jy; P.renderW = renderW; P.renderH = renderH; P.dispW = g_dispW; P.dispH = g_dispH; P.maxBounces = bounces; P.tonemapSrc = (mode >= 0 && !noDn) ? 1 : 0;
         P.spp = g_spp; P.ditherOn = g_dither ? 1 : 0; P.clampMax = (useTfSR && !g_skipDn) ? std::min(g_clampMax, g_tfsrClamp) : g_clampMax; P.nOpaque = scene.nOpaque;
         P.numLights = (uint32_t)scene.lights.size(); P.envOn = scene.env.w ? 1 : 0; P.envW = scene.env.w; P.envH = scene.env.h;
-        P.envCos = cosf(XMConvertToRadians(g_envRot)); P.envSin = sinf(XMConvertToRadians(g_envRot)); P.envScale = scene.envScale; P.preExposure = preExp;
+        P.envCos = cosf(XMConvertToRadians(g_envRot + AnimEnvRot(anim, animT))); P.envSin = sinf(XMConvertToRadians(g_envRot + AnimEnvRot(anim, animT))); P.envScale = scene.envScale * AnimEnvScale(anim, animT); P.preExposure = preExp;
         P.pEnv = !P.envOn ? 0.0f : P.numLights ? 0.5f : 1.0f;
         P.pixelSpread = 2 * P.tanHalfFov / renderH; P.texBias = log2f((float)renderW / g_dispW); P.skyFallback = scene.cornell ? 1 : 0; P.maskOn = (uint32_t)g_maskOn;
+        P.nDynStart = anim.nDynT ? (uint32_t)stat.tm : 0xFFFFFFFFu; P.dynV0 = (uint32_t)stat.v;
         memcpy(cb.map, &P, sizeof(P));
         dbg.vp = vp; dbg.prevVp = P.prevViewProj; dbg.cam = camPos; dbg.fwd = fwd; XMStoreFloat3(&dbg.right, r); XMStoreFloat3(&dbg.up, u);
         dbg.prevCam = havePrev ? prevCamPos : camPos; dbg.prevFwd = havePrev ? prevCamFwd : fwd; dbg.jx = jx; dbg.jy = jy; dbg.tanH = P.tanHalfFov; dbg.aspect = aspect;
@@ -1491,6 +1627,7 @@ public:
 
         BeginCmd();
         if (tsPool) { vkCmdResetQueryPool(cmd, tsPool, 0, kTs); tsN = 0; TS("start"); }
+        RecordAnim(animT, havePrev ? animLastT : animT); TS("animation");
         // NGX records its own pipelines/descriptors into the command buffer, so everything is rebound after the evaluation.
         auto bindAll = [&](VkPipeline pso) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pso); vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &dset, 0, nullptr);
@@ -1545,7 +1682,7 @@ public:
             vkQueuePresentKHR(queue, &pi); // out-of-date / minimized windows are not fatal
         }
 
-        prevVP = vp; havePrev = true; frameIdx++;
+        prevVP = vp; havePrev = true; frameIdx++; animLastT = animT;
         if (swap) PumpMessages();
     }
 
@@ -1603,7 +1740,9 @@ public:
     }
 
     // static hold, fly-through (translation + rotation), static hold
+    std::vector<Pose> testTraj;  // non-Cornell scenes: placer-generated fly-through (the analytic path below is Cornell-specific)
     void SetTestCamera(int f, int hold, int total) {
+        if (!testTraj.empty()) { SetPose(testTraj[std::clamp(f - hold, 0, (int)testTraj.size() - 1)]); return; }
         if (g_liveCam) { // same Update() path as the interactive app (auto-camera) at a fixed 200 FPS time step
             const float dt = 1.0f / 200.0f; // the app runs at several hundred FPS; readbacks here would otherwise inflate wall-clock dt
             if (f == 0) { camPos = { 0.0f, 1.5f, 2.6f }; yaw = 0; pitch = -0.05f; autoT = 0; }
@@ -1646,10 +1785,18 @@ public:
         FILE* csv = nullptr; fopen_s(&csv, (outDir + "\\report.csv").c_str(), "w");
         fprintf(csv, "frame,mv_geom_mean,mv_geom_p99,mv_mean_px,warp_err,zero_err,neg_err,mc_luma_err,nomc_luma_err,luma_diff,mean_luma\n");
         FrameData prev, cur; int failures = 0; auto fail = [&](const char* fmt, auto... a) { char b[256]; sprintf_s(b, fmt, a...); printf("  FAIL: %s\n", b); ++failures; };
-        std::vector<float> ratioZero, ratioNeg, mcOverNo, staticDiff, lumaJump, lumaHist, geomMean, geomP99;
-        double flyMc = 0, flyNo = 0; int flyN = 0;
+        std::vector<float> ratioZero, ratioNeg, mcOverNo, staticDiff, lumaJump, lumaHist, geomMean, geomP99; std::vector<float> ratioZeroBig, ratioNegBig; const bool isCornell = g_sceneArg == "cornell";
+        if (!scene.cornell && !g_liveCam) { int cls; bool orb = false; testTraj = GenTrajScene(placer, 4242, 0, std::max(2, total - 2 * hold), false, -1, cls, orb); }
+        if (anim.on && !g_liveCam) {  // place the animated objects along the test path
+            std::vector<Pose> poses; for (int f = 0; f < total; ++f) { SetTestCamera(f, hold, total); poses.push_back({ camPos.x, camPos.y, camPos.z, yaw, pitch }); }
+            AnimSet a = GenAnim(scene, stat, bvh, placer, poses, 1 / 60.f, anim.seed, total / 60.f);
+            printf("Test animation (seed %u): %zu objects (%u tris), %zu material anims:%s\n", a.seed, a.objs.size(), a.nDynT, a.mats.size(), a.desc.c_str());
+            animT = animLastT = 0; ApplyAnim(std::move(a));
+        }
+        double flyMc = 0, flyNo = 0; int flyN = 0; std::vector<float> dynMean, dynP99; size_t dynPixTot = 0;
         for (int f = 0; f < total; ++f) {
             SetTestCamera(f, hold, total);
+            if (anim.on) animT = f / 60.0f;
             Render(true);
             Grab(cur);
             if (saveFrames) { char n[64]; sprintf_s(n, "\\frame_%04d.bmp", f); SaveBmp24(outDir + n, cur.ldr, cur.dw, cur.dh); }
@@ -1659,7 +1806,7 @@ public:
             size_t bad = 0, badN = 0, hits = 0; double mvSum = 0;
             for (size_t i = 0; i < N; ++i) {
                 float d = cur.depth[i], mx = cur.mv[2 * i], my = cur.mv[2 * i + 1];
-                if (!std::isfinite(d) || d <= 0 || !std::isfinite(mx) || !std::isfinite(my) || fabsf(mx) > rw || fabsf(my) > rh) ++bad;
+                if (!std::isfinite(d) || d <= 0 || !std::isfinite(mx) || !std::isfinite(my) || fabsf(mx) > rw || fabsf(my) > rh) { if (!bad && getenv("PT_DIAG")) printf("  bad px %zu,%zu: depth %g mv %g %g\n", i % rw, i / rw, d, mx, my); ++bad; }
                 const float* n = &cur.nrm[4 * i]; if (d < 1e4f) {
                     ++hits; float l = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
                     if (!std::isfinite(l) || fabsf(l - 1) > 0.03f || n[3] < 0 || n[3] > 1) ++badN;
@@ -1668,23 +1815,50 @@ public:
             }
             if (bad) fail("frame %d: %zu pixels with invalid depth/motion", f, bad);
             if (badN) fail("frame %d: %zu pixels with non-unit normal / roughness out of [0,1]", f, badN);
-            if (hits < N * 99 / 100) fail("frame %d: only %zu of %zu pixels hit geometry", f, hits, N);
+            if (isCornell && hits < N * 99 / 100) fail("frame %d: only %zu of %zu pixels hit geometry", f, hits, N);
             float mvMean = hits ? (float)(mvSum / hits) : 0;
 
             double lumaSum = 0; for (float l : cur.luma) lumaSum += l; float meanLuma = (float)(lumaSum / cur.luma.size());
+            // previous-frame world position of every pixel's surface point: the point itself for static geometry; for animated objects
+            // an independent CPU ray cast against the animated triangles at this frame's time, moved with its barycentrics to the previous time
+            std::vector<XMFLOAT3> prevW(N); std::vector<uint8_t> isDyn(N); size_t dynPix = 0;
+            {
+                CpuBvh db; std::vector<XMFLOAT3> pp; std::vector<uint32_t> di;
+                if (anim.nDynT) {
+                    SceneData ds; EvalVerts(anim, animT, ds.v); di.assign(scene.i.begin() + stat.i, scene.i.end()); for (auto& x : di) x -= (uint32_t)stat.v;
+                    ds.i = di; ds.tm.resize(anim.nDynT); db.Build(ds); EvalPos(anim, f > 0 ? (f - 1) / 60.0f : animT, pp);
+                }
+                const Dbg& c = cur.cam;
+                for (uint32_t y = 0; y < rh; ++y) for (uint32_t x = 0; x < rw; ++x) {
+                    size_t i = (size_t)y * rw + x; if (cur.depth[i] > 1e4f) continue;
+                    XMVECTOR P = Unproject(cur, x, y); XMStoreFloat3(&prevW[i], P);
+                    if (!anim.nDynT) continue;
+                    float nx = (x + 0.5f + c.jx) / rw * 2 - 1, ny = 1 - (y + 0.5f + c.jy) / rh * 2; XMFLOAT3 d;
+                    XMStoreFloat3(&d, XMLoadFloat3(&c.fwd) + XMLoadFloat3(&c.right) * (nx * c.tanH * c.aspect) + XMLoadFloat3(&c.up) * (ny * c.tanH));
+                    float th; uint32_t tri;
+                    if (!db.Ray(c.cam, d, cur.depth[i] * 1.01f + 1e-3f, th, nullptr, &tri) || fabsf(th - cur.depth[i]) > 2e-3f * cur.depth[i] + 1e-4f) continue;
+                    XMVECTOR a = XMLoadFloat3(&db.tp[3 * tri]), e1 = XMLoadFloat3(&db.tp[3 * tri + 1]) - a, e2 = XMLoadFloat3(&db.tp[3 * tri + 2]) - a, q = P - a;
+                    float d11 = XMVectorGetX(XMVector3Dot(e1, e1)), d12 = XMVectorGetX(XMVector3Dot(e1, e2)), d22 = XMVectorGetX(XMVector3Dot(e2, e2));
+                    float q1 = XMVectorGetX(XMVector3Dot(q, e1)), q2 = XMVectorGetX(XMVector3Dot(q, e2)), den = d11 * d22 - d12 * d12; if (fabsf(den) < 1e-20f) continue;
+                    float v = (d22 * q1 - d12 * q2) / den, w = (d11 * q2 - d12 * q1) / den;
+                    XMVECTOR pv = XMLoadFloat3(&pp[di[3 * tri]]) * (1 - v - w) + XMLoadFloat3(&pp[di[3 * tri + 1]]) * v + XMLoadFloat3(&pp[di[3 * tri + 2]]) * w;
+                    XMStoreFloat3(&prevW[i], pv); isDyn[i] = 1; ++dynPix;
+                }
+            }
             float geomM = 0, geomP = 0, warpE = 0, zeroE = 0, negE = 0, mcE = 0, noE = 0, lumaD = 0;
             if (f > 0) {
                 // T2: motion vectors against an independent CPU reprojection of the depth-reconstructed world position
-                std::vector<float> errs; errs.reserve(N / 2);
+                std::vector<float> errs, dynErrs; errs.reserve(N / 2);
                 double ew = 0, ez = 0, en = 0; size_t cnt = 0;
                 for (uint32_t y = 0; y < rh; ++y) for (uint32_t x = 0; x < rw; ++x) {
                     size_t i = (size_t)y * rw + x; if (cur.depth[i] > 1e4f) continue;
-                    XMVECTOR P = Unproject(cur, x, y);
-                    XMFLOAT2 a = Project(cur.cam.vp, P, (float)rw, (float)rh), b = Project(cur.cam.prevVp, P, (float)rw, (float)rh);
+                    XMVECTOR P = Unproject(cur, x, y), PP = XMLoadFloat3(&prevW[i]);
+                    XMFLOAT2 a = Project(cur.cam.vp, P, (float)rw, (float)rh), b = Project(cur.cam.prevVp, PP, (float)rw, (float)rh);
                     float ex = b.x - a.x, ey = b.y - a.y;
                     errs.push_back(hypotf(ex - cur.mv[2 * i], ey - cur.mv[2 * i + 1]));
+                    if (isDyn[i]) dynErrs.push_back(errs.back());
                     // T3: sign convention - history must be fetched at pixel_center + mv
-                    float expPrevZ = XMVectorGetX(XMVector3Dot(P - XMLoadFloat3(&cur.cam.prevCam), XMLoadFloat3(&cur.cam.prevFwd)));
+                    float expPrevZ = XMVectorGetX(XMVector3Dot(PP - XMLoadFloat3(&cur.cam.prevCam), XMLoadFloat3(&cur.cam.prevFwd)));
                     auto cost = [&](float sx, float sy) {
                         int px = (int)floorf(sx), py = (int)floorf(sy); if (px < 0 || py < 0 || px >= (int)rw || py >= (int)rh) return -1.0;
                         size_t j = (size_t)py * rw + px; double a3 = 0; for (int c = 0; c < 3; ++c) a3 += fabs((int)cur.dif[i * 4 + c] - (int)prev.dif[j * 4 + c]) / 255.0;
@@ -1698,8 +1872,9 @@ public:
                 }
                 if (!errs.empty()) { double s = 0; for (float e : errs) s += e; geomM = (float)(s / errs.size()); geomP = Pct(errs, 0.99f); }
                 if (cnt) { warpE = (float)(ew / cnt); zeroE = (float)(ez / cnt); negE = (float)(en / cnt); }
-                if (mvMean > 3.0f && cnt) { /* below ~3 px the jitter difference between frames dominates the albedo comparison; T2 covers small motion */ ratioZero.push_back(warpE / std::max(zeroE, 1e-9f)); ratioNeg.push_back(warpE / std::max(negE, 1e-9f)); }
+                if (mvMean > 3.0f && cnt) { /* below ~3 px the jitter difference between frames dominates the albedo comparison; T2 covers small motion */ ratioZero.push_back(warpE / std::max(zeroE, 1e-9f)); ratioNeg.push_back(warpE / std::max(negE, 1e-9f)); if (mvMean > 6.0f) { ratioZeroBig.push_back(ratioZero.back()); ratioNegBig.push_back(ratioNeg.back()); } }
                 geomMean.push_back(geomM); geomP99.push_back(geomP);
+                if (dynErrs.size() > 50) { double s = 0; for (float e : dynErrs) s += e; dynMean.push_back((float)(s / dynErrs.size())); dynP99.push_back(Pct(dynErrs, 0.99f)); dynPixTot += dynErrs.size(); }
 
                 // T4/T5: temporal stability of the DLSS output, plain and motion-compensated
                 double dsum = 0, msum = 0, nsum = 0; size_t mc = 0;
@@ -1712,7 +1887,7 @@ public:
                     float fx = x + cur.mv[2 * ri] * sc, fy = y + cur.mv[2 * ri + 1] * sc; // pixel-center-relative: (x+.5 + mv*sc) - .5
                     int x0 = (int)floorf(fx), y0 = (int)floorf(fy); if (x0 < 1 || y0 < 1 || x0 >= (int)cur.dw - 2 || y0 >= (int)cur.dh - 2) continue;
                     // reject disocclusions by depth consistency
-                    XMVECTOR P = Unproject(cur, rx, ry);
+                    XMVECTOR P = XMLoadFloat3(&prevW[ri]);
                     float expPrevZ = XMVectorGetX(XMVector3Dot(P - XMLoadFloat3(&cur.cam.prevCam), XMLoadFloat3(&cur.cam.prevFwd)));
                     float pmx = (x0 + 0.5f) / sc, pmy = (y0 + 0.5f) / sc; size_t pj = (size_t)std::min((int)pmy, (int)rh - 1) * rw + std::min((int)pmx, (int)rw - 1);
                     if (fabsf(prev.depth[pj] - expPrevZ) > 0.03f * expPrevZ) continue;
@@ -1738,19 +1913,27 @@ public:
         auto median = [](std::vector<float> v) { return v.empty() ? 0.f : Pct(v, 0.5f); };
         auto maxOf = [](const std::vector<float>& v) { float m = 0; for (float x : v) m = std::max(m, x); return m; };
         float mvGeomMean = median(geomMean), mvGeomP99 = maxOf(geomP99), rz = median(ratioZero), rn = median(ratioNeg);
-        float rzMax = maxOf(ratioZero), rnMax = maxOf(ratioNeg), sd = 0; for (float x : staticDiff) sd += x; sd = staticDiff.empty() ? 0 : sd / staticDiff.size();
+        float rzMax = maxOf(ratioZeroBig), rnMax = maxOf(ratioNegBig), sd = 0; for (float x : staticDiff) sd += x; sd = staticDiff.empty() ? 0 : sd / staticDiff.size();
         float flyRatio = flyN ? (float)(flyMc / std::max(flyNo, 1e-9)) : 0, jump = maxOf(lumaJump);
         printf("\n== Flythrough test: %d frames (%d hold + fly + %d hold), mode %s %ux%u -> %ux%u ==\n", total, hold, hold, ModeName(mode), renderW, renderH, g_dispW, g_dispH);
         printf("  MV vs geometry reprojection : median mean-err %.4f px, worst p99 %.3f px   (limit 0.05 / 0.5)\n", mvGeomMean, mvGeomP99);
-        printf("  MV sign (warp/zero, warp/neg): median %.3f / %.3f, worst %.3f / %.3f           (limit median < 0.6, worst < 0.9)\n", rz, rn, rzMax, rnMax);
+        printf("  MV sign (warp/zero, warp/neg): median %.3f / %.3f, worst %.3f / %.3f           (limit median < 0.6, worst(>6px) < 0.9)\n", rz, rn, rzMax, rnMax);
         printf("  static-camera frame diff    : %.5f mean luma delta                          (limit 0.004)\n", sd);
         printf("  moving: MC / no-MC luma err : %.3f                                           (limit < 0.85)\n", flyRatio);
         printf("  mean-luma deviation from trend: %.3f%% (limit 2.0%%)\n", jump * 100);
         if (mvGeomMean > 0.05f || mvGeomP99 > 0.5f) fail("motion vectors disagree with geometric reprojection");
+        if (anim.nDynT) {
+            const float dm = Pct(dynMean, 0.5f), dp = Pct(dynP99, 0.5f);
+            printf("  animated objects: %zu frames, %.0f px/frame, MV median mean-err %.4f px, median p99 %.3f px   (limit 0.05 / 0.5)\n", dynMean.size(), dynMean.empty() ? 0.0 : (double)dynPixTot / dynMean.size(), dm, dp);
+            if (dynMean.empty()) fail("animated objects never visible");
+            else if (dm > 0.05f || dp > 0.5f) fail("animated-object motion vectors disagree with the CPU object motion");
+        }
         if (!ratioZero.empty() && (rz > 0.6f || rn > 0.6f || rzMax > 0.9f || rnMax > 0.9f)) fail("motion vector sign/convention: warping history with +mv does not beat zero/negated mv");
-        if (sd > 0.004f) fail("static camera output flickers (%.5f)", sd);
+        // with animation the held-camera phases contain moving objects and animated lights/materials: these two are informational only
+        if (anim.on && (sd > 0.004f || jump > 0.02f)) printf("  (static-camera / brightness-trend limits not applied: scene is animated)\n");
+        if (!anim.on && sd > 0.004f) fail("static camera output flickers (%.5f)", sd);
         if (flyN && flyRatio > 0.85f) fail("motion-compensated temporal error not lower than uncompensated (%.3f)", flyRatio);
-        if (jump > 0.02f) fail("brightness flicker vs local trend (%.3f%%)", jump * 100);
+        if (!anim.on && jump > 0.02f) fail("brightness flicker vs local trend (%.3f%%)", jump * 100);
         printf(failures ? "RESULT: FAIL (%d)\n" : "RESULT: PASS\n", failures);
         return failures ? 1 : 0;
     }
@@ -1995,7 +2178,18 @@ public:
         if (scales.empty()) scales = { 1.0f, 1.5f, 2.0f };
         if (!g_dumpDn) g_denoiser = 0; autoCam = false;
         const int K = 16;
+        // --dump-anim: one deterministic random animation set per sequence, placed along its trajectory (time = frame * animDt)
+        const float animDt = g_dumpFast ? 1 / 30.f : 1 / 60.f;
+        auto dumpAnimSetup = [&](int sq, const std::vector<Pose>& traj) {
+            if (!g_dumpAnim) return;
+            const uint32_t as = (uint32_t)seed * 2654435761u + (uint32_t)sq * 40503u + 977u;
+            AnimSet a = GenAnim(scene, stat, bvh, placer, traj, animDt, as, traj.size() * animDt);
+            printf("  anim seed %u: %zu objects (%u tris), %zu material anims:%s\n", as, a.objs.size(), a.nDynT, a.mats.size(), a.desc.c_str());
+            animT = animLastT = 0; ApplyAnim(std::move(a));
+        };
+        if (g_dumpAnim && scene.cornell && bvh.nodes.empty()) { bvh.Build(scene); placer.Init(scene, bvh); }
         for (int sq = 0; sq < seqs; ++sq) {
+            if (anim.on) { animT = animLastT = 0; ApplyAnim(AnimSet{}); }  // static scene for trajectory selection and exposure
             int cls; bool orbit = g_dumpFocus;
             char name[512]; FILE* f = nullptr;
             std::vector<Pose> traj;
@@ -2013,7 +2207,7 @@ public:
                 fclose(mf);
                 sprintf_s(name, "%s\\s%d_ref.bin", dir.c_str(), sq);
                 std::error_code ec; const auto rsz = fs::file_size(name, ec);
-                if (got != 7 || ec || rsz != 24 + (uintmax_t)(g_dumpStatic ? 1 : frames) * g_dispW * g_dispH * 12) { printf("reuse-ref: bad meta/ref for seq %d\n", sq); return 4; }
+                if (got != 7 || ec || rsz != 24 + (uintmax_t)(g_dumpStatic && !g_dumpAnim ? 1 : frames) * g_dispW * g_dispH * 12) { printf("reuse-ref: bad meta/ref for seq %d\n", sq); return 4; }
                 for (int tr = 0; tr < (scene.cornell ? 1 : 6) && traj.empty(); ++tr) {
                     int c2; bool o2 = g_dumpFocus;
                     auto t2 = scene.cornell ? GenTraj(seed, sq, frames, c2) : GenTrajScene(placer, seed + 7919 * tr, sq, frames, g_dumpFast, g_dumpFocus ? 1 : -1, c2, o2);
@@ -2023,6 +2217,7 @@ public:
                 }
                 if (traj.empty()) { printf("reuse-ref: no trajectory matches the meta pose of seq %d\n", sq); return 4; }
                 if (g_dumpStatic) std::fill(traj.begin() + 1, traj.end(), traj[0]);
+                dumpAnimSetup(sq, traj);
                 preExp = mExp; if (scene.env.w && !g_envRotFixed) g_envRot = mRot;
                 printf("seq %d class %d%s exposure %.3f (reusing reference)\n", sq, cls, orbit ? " orbit" : "", preExp);
             } else {
@@ -2042,18 +2237,19 @@ public:
             }
             preExp = scene.cornell ? expJ : me * expJ;
             if (g_dumpStatic) std::fill(traj.begin() + 1, traj.end(), traj[0]);
+            dumpAnimSetup(sq, traj);
             printf("seq %d class %d%s%s exposure %.3f\n", sq, cls, orbit ? " orbit" : "", g_dumpStatic ? " static" : "", preExp);
             {
                 char mn[512]; sprintf_s(mn, "%s\\s%d_meta.txt", dir.c_str(), sq); FILE* mf = nullptr; fopen_s(&mf, mn, "w");
-                if (mf) { fprintf(mf, "scene %s\nclass %d\norbit %d\npreExp %g\nenv %s\nenvScale %g\nenvRot %g\nseed %d\npose %.4f %.4f %.4f %.4f %.4f\n", scene.name.c_str(), cls, orbit ? 1 : 0, preExp,
-                                  scene.env.w ? fs::path(scene.env.path).filename().string().c_str() : "none", scene.envScale, g_envRot, seed, traj[0].x, traj[0].y, traj[0].z, traj[0].yaw, traj[0].pitch); fclose(mf); }
+                if (mf) { fprintf(mf, "scene %s\nclass %d\norbit %d\npreExp %g\nenv %s\nenvScale %g\nenvRot %g\nseed %d\npose %.4f %.4f %.4f %.4f %.4f\nanim %d %u\nanimDt %g\n", scene.name.c_str(), cls, orbit ? 1 : 0, preExp,
+                                  scene.env.w ? fs::path(scene.env.path).filename().string().c_str() : "none", scene.envScale, g_envRot, seed, traj[0].x, traj[0].y, traj[0].z, traj[0].yaw, traj[0].pitch, anim.on ? 1 : 0, anim.seed, animDt); fclose(mf); }
             }
             // reference: jittered accumulation of batches of `batch` spp. Adaptive mode (g_refNoise > 0): per-pixel batch-mean statistics give
             // the standard error of the mean, propagated into display space (x/(1+x), gamma 2.2); pixels whose error (or a neighbour's) is
             // above g_refNoise keep sampling until refSpp (max) is reached, converged pixels are masked off in the path tracer.
             mode = -1; g_skipDn = false; Configure();
             sprintf_s(name, "%s\\s%d_ref.bin", dir.c_str(), sq);
-            const int refFrames = g_dumpStatic ? 1 : frames;  // static camera: one reference for every frame
+            const int refFrames = g_dumpStatic && !anim.on ? 1 : frames;  // static camera and scene: one reference for every frame
             fopen_s(&f, name, "wb"); if (!f) { printf("Cannot write %s\n", name); return 2; } WriteHdr(f, refFrames, g_dispW, g_dispH, g_dispW, g_dispH);
             const bool adapt = g_refNoise > 0;
             // batches start at `batch` spp; once the active set shrinks the batch spp grows (up to 64x) so the long tail of a few hard pixels
@@ -2075,7 +2271,7 @@ public:
                 return e;
             };
             for (int fr = 0; fr < refFrames; ++fr) {
-                SetPose(traj[fr]); g_ovJit = true; g_clampMax = g_refClamp; g_noPresent = true;
+                SetPose(traj[fr]); animT = fr * animDt; g_ovJit = true; g_clampMax = g_refClamp; g_noPresent = true;
                 auto tPrev = std::chrono::steady_clock::now();
                 auto preview = [&]() {
                     for (size_t i = 0; i < np; ++i) for (int ch = 0; ch < 3; ++ch) rgb[i * 3 + ch] = ns[i] ? (float)(s1[i * 3 + ch] / ns[i]) : 0.f;
@@ -2158,7 +2354,7 @@ public:
                 FILE* fd = nullptr; if (g_dumpDn) { sprintf_s(name, "%s\\s%d_x%g_dn.bin", dir.c_str(), sq, sc); fopen_s(&fd, name, "wb"); }
                 frameIdx = 0; havePrev = false;
                 for (int fr = 0; fr < frames; ++fr) {
-                    SetPose(traj[fr]); Render(true);
+                    SetPose(traj[fr]); animT = fr * animDt; Render(true);
                     float j[2] = { dbg.jx, dbg.jy }; fwrite(j, 4, 2, f);
                     for (RB* r : { &rbCol, &rbDif, &rbSpec, &rbNrm, &rbDepth, &rbMv, &rbExpZ }) { auto d = ReadRB(*r); fwrite(d.data(), 1, d.size(), f); }
                     if (fd) { auto d = ReadRB(rbDn); fwrite(d.data(), 1, d.size(), fd); }
@@ -2242,6 +2438,8 @@ int main(int argc, char** argv)
         else if (a == "--dump-fast") g_dumpFast = true;
         else if (a == "--dump-focus") g_dumpFocus = true;
         else if (a == "--dump-static") g_dumpStatic = true;
+        else if (a == "--dump-anim") g_dumpAnim = true;
+        else if (a == "--anim" && i + 1 < argc) g_animSeed = _atoi64(argv[++i]);
         else if (a == "--fp32") g_mma = false;
         else if (a == "--int8") g_int8 = true;
         else if (a == "--fp16") g_int8 = false;

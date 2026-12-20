@@ -16,7 +16,8 @@
     uint numLights; uint envW; uint envH; uint envOn;
     float envCos; float envSin; float envScale; float preExposure;
     float pEnv; float pixelSpread; float texBias; uint skyFallback;     // pEnv: NEE probability of sampling the HDRI instead of a light triangle
-    uint maskOn; uint3 padM;                                            // maskOn: adaptive reference sampling, skip pixels with gActive == 0
+    uint maskOn; uint nDynStart; uint dynV0; uint padM;                 // maskOn: adaptive reference sampling, skip pixels with gActive == 0
+                                                                        // triangles >= nDynStart are animated (TLAS instance 1), their vertices start at dynV0
 };
 
 #if defined(USE_SW_BVH)
@@ -29,7 +30,7 @@
 [[vk::binding(2, 0)]] ByteAddressBuffer gVerts   : register(t1); // pos.xyz, normal.xyz, uv (32 bytes)
 [[vk::binding(3, 0)]] ByteAddressBuffer gIdx     : register(t2);
 [[vk::binding(4, 0)]] ByteAddressBuffer gTriInfo : register(t3); // (material, light-selection pdf per unit area) per triangle
-[[vk::binding(5, 0)]] ByteAddressBuffer gMats    : register(t4); // 96 bytes per material (see Material)
+[[vk::binding(5, 0)]] ByteAddressBuffer gMats    : register(t4); // 128 bytes per material (see Material)
 [[vk::binding(6, 0)]] Texture2D<float4> gColorIn : register(t5);
 [[vk::binding(7, 0)]] Texture2D<float4> gDlssOut : register(t6);
 
@@ -48,14 +49,17 @@
 [[vk::binding(19, 0)]] SamplerState gSamp;
 [[vk::binding(20, 0)]] Texture2D<float4> gTex[];
 [[vk::binding(21, 0)]] ByteAddressBuffer gActive; // one uint per render pixel (adaptive reference sampling)
-[[vk::binding(22, 0)]] ByteAddressBuffer gBvhNodes; // 32-byte ComputeBvhNode records
-[[vk::binding(23, 0)]] ByteAddressBuffer gBvhTris;  // triangle-index permutation for BVH leaves
+[[vk::binding(22, 0)]] ByteAddressBuffer gBvhNodes; // 32-byte ComputeBvhNode records (compute fallback)
+[[vk::binding(23, 0)]] ByteAddressBuffer gBvhTris;  // triangle-index permutation for BVH leaves (compute fallback)
+[[vk::binding(24, 0)]] ByteAddressBuffer gPrevPos; // previous-frame world position (float3) per animated vertex (index - dynV0)
 
 static const float PI = 3.14159265359;
 
 struct Material { float3 base; float metal; float3 emission; float rough; float checker; int texBase, texMR, texNrm, texEmis; uint alphaMode; float alphaCutoff; float normalScale;
-                  float transmission, ior, coat, coatRough; float3 sigma; uint flags; };
-static const uint MAT_STRIDE = 96;
+                  float transmission, ior, coat, coatRough; float3 sigma; uint flags;
+                  float4 uvM; float2 uvOff; uint video; float videoT; };
+static const uint MAT_STRIDE = 128;
+static const uint MAT_UVXFORM = 2, MAT_VIDEO_EMIS = 4, MAT_VIDEO_BASE = 8;
 static const float PASS_ALPHA = 0.12;  // glass up to this GGX alpha casts transparent shadows (and is transparent for light MIS)
 static const float PSR_ALPHA = 0.012;  // glass up to this alpha is replaced in the guide buffers by the surface seen through it
 
@@ -70,8 +74,11 @@ Material LoadMat(uint id)
     m.texBase = int(c.y); m.texMR = int(c.z); m.texNrm = int(c.w); m.texEmis = int(d.x);
     m.alphaMode = d.y; m.alphaCutoff = asfloat(d.z); m.normalScale = asfloat(d.w);
     m.transmission = e.x; m.ior = e.y; m.coat = e.z; m.coatRough = e.w; m.sigma = asfloat(f.xyz); m.flags = f.w;
+    m.uvM = asfloat(gMats.Load4(o + 96)); uint4 g = gMats.Load4(o + 112);
+    m.uvOff = asfloat(g.xy); m.video = g.z; m.videoT = asfloat(g.w);
     return m;
 }
+float2 MatUV(Material m, float2 uv) { return (m.flags & MAT_UVXFORM) ? float2(dot(m.uvM.xy, uv), dot(m.uvM.zw, uv)) + m.uvOff : uv; }
 
 // ---------------- RNG ----------------
 uint PcgHash(uint v)
@@ -167,6 +174,39 @@ float4 SampleTex(int ti, float2 uv, float lodNoRes)
 {
     uint w, h, levels; gTex[NonUniformResourceIndex(ti)].GetDimensions(0, w, h, levels);
     return SampleTexL(ti, uv, lodNoRes + 0.5 * log2(float(w * h)));
+}
+
+// Procedural "video" textures (animated material patterns, anim.h): rgb in [0, 1] at uv and time t. fw: uv footprint of a pixel;
+// patterns fade to their mean when minified (no mips).
+float3 VideoPattern(uint id, float2 uv, float t, float fw)
+{
+    float3 c = 0, avg = 0.5; float freq = 8;
+    if (id == 1) { float2 q = floor((uv + float2(t * 0.25, t * 0.1)) * 8); c = ((int(q.x) + int(q.y)) & 1) ? float3(0.9, 0.9, 0.9) : float3(0.08, 0.08, 0.08); avg = 0.49; }
+    else if (id == 2) { float s = frac(uv.x * 6 + uv.y * 2 + t * 0.6); c = s < 0.5 ? float3(1, 0.35, 0.1) : float3(0.1, 0.45, 1); avg = float3(0.55, 0.4, 0.55); freq = 7; }
+    else if (id == 3)
+    {
+        float2 cell = floor(uv * 6), g = frac(uv * 6) - 0.5; float r = 0.28 + 0.14 * sin(t * 3 + dot(cell, float2(1.7, 2.3)));
+        c = length(g) < r ? float3(1, 0.85, 0.35) : float3(0.04, 0.05, 0.14); avg = float3(0.3, 0.27, 0.2); freq = 12;
+    }
+    else if (id == 4)
+    {
+        float2 p = frac(uv); float v = 0;
+        [unroll] for (int k = 0; k < 3; ++k) { float2 cc = 0.5 + 0.33 * float2(sin(t * (0.7 + 0.3 * k) + k * 2.1), cos(t * (0.9 + 0.2 * k) + k * 1.3)); float2 dd = p - cc; v += 0.012 / (dot(dd, dd) + 0.01); }
+        c = saturate(v * float3(0.35, 0.6, 1.0)); avg = float3(0.3, 0.45, 0.6); freq = 2;
+    }
+    else if (id == 5) { float v = sin(uv.x * 9 + t) + sin(uv.y * 8 + t * 1.3) + sin((uv.x + uv.y) * 6 + t * 0.7); c = 0.5 + 0.5 * cos(v + float3(0, 2.1, 4.2)); freq = 3; }
+    else if (id == 6)
+    {
+        uint sh = PcgHash(uint(floor(t / 1.5)) * 747796405u + 1u); float2 q = floor(frac(uv) * float2(2 + sh % 5, 2 + (sh >> 4) % 4));
+        uint cl = PcgHash(sh ^ uint(q.x * 7 + q.y * 13)); c = float3(cl & 255, (cl >> 8) & 255, (cl >> 16) & 255) / 255.0; freq = 6;
+    }
+    else if (id == 7)
+    {
+        float row = floor(frac(uv.y) * 5); uint hs = PcgHash(uint(floor(uv.x * 12 + t * (1 + row) * 2) + 4096) + uint(row) * 1000u);
+        c = (hs & 1) ? float3(0.95, 0.85, 0.2) : float3(0.04, 0.04, 0.04); avg = float3(0.5, 0.45, 0.12); freq = 24;
+    }
+    else return 1;
+    return lerp(c, avg, saturate(fw * freq * 2 - 0.5));
 }
 
 // alpha test for candidates on the non-opaque geometry (alpha-masked, constant-coverage or transmissive materials).
@@ -377,7 +417,7 @@ Hit TraceRay(float3 o, float3 d, float tmax, uint seed)
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return h;
     h.hit = true;
     h.t = q.CommittedRayT();
-    h.prim = q.CommittedPrimitiveIndex() + (q.CommittedGeometryIndex() == 1 ? nOpaque : 0);
+    h.prim = q.CommittedInstanceID() == 1 ? nDynStart + q.CommittedPrimitiveIndex() : q.CommittedPrimitiveIndex() + (q.CommittedGeometryIndex() == 1 ? nOpaque : 0);
     h.bc = q.CommittedTriangleBarycentrics();
     return h;
 #endif
@@ -596,6 +636,7 @@ bool SampleBsdf(Surface s, float3 N, float3 V, inout Rng rng, out float3 L, out 
 struct SurfHit
 {
     float3 P;
+    float3 prevP;  // the same surface point in the previous frame (animated geometry), else P
     float3 N;      // shading normal (normal-mapped) facing the viewer
     float3 Ng;     // geometric normal facing the viewer
     bool   front;  // hit the side the vertex normals point to (emitters are one-sided)
@@ -615,9 +656,16 @@ SurfHit Shade(Hit h, float3 d, float coneWidth)
     float3 w = float3(1 - h.bc.x - h.bc.y, h.bc.x, h.bc.y);
     uint2 info = gTriInfo.Load2(h.prim * 8);
     Material m = LoadMat(info.x);
+    t.t0 = MatUV(m, t.t0); t.t1 = MatUV(m, t.t1); t.t2 = MatUV(m, t.t2);
     SurfHit s;
     s.pdfA = asfloat(info.y);
     s.P = t.p0 * w.x + t.p1 * w.y + t.p2 * w.z;
+    s.prevP = s.P;
+    if (h.prim >= nDynStart)
+    {
+        uint3 idx = gIdx.Load3(h.prim * 12) - dynV0;
+        s.prevP = asfloat(gPrevPos.Load3(idx.x * 12)) * w.x + asfloat(gPrevPos.Load3(idx.y * 12)) * w.y + asfloat(gPrevPos.Load3(idx.z * 12)) * w.z;
+    }
     float3 e1 = t.p1 - t.p0, e2 = t.p2 - t.p0;
     float3 gc = cross(e1, e2); float a2 = length(gc);
     float3 Nv = t.n0 * w.x + t.n1 * w.y + t.n2 * w.z;
@@ -636,6 +684,12 @@ SurfHit Shade(Hit h, float3 d, float coneWidth)
     if (m.texBase >= 0) base *= SampleTex(m.texBase, uv, lod).rgb;
     if (m.texMR >= 0) { float4 mr = SampleTex(m.texMR, uv, lod); rough *= mr.g; metal *= mr.b; }
     if (m.texEmis >= 0 && any(emis > 0)) emis *= SampleTex(m.texEmis, uv, lod).rgb;
+    if (m.video != 0 && (m.flags & (MAT_VIDEO_BASE | MAT_VIDEO_EMIS)))
+    {
+        float3 vc = VideoPattern(m.video, uv, m.videoT, exp2(lod - texBias));
+        if (m.flags & MAT_VIDEO_BASE) base *= vc;
+        if (m.flags & MAT_VIDEO_EMIS) emis *= vc;
+    }
     if (m.checker > 0.5)
     {
         int2 c = (int2)floor(s.P.xz * 1.0);
@@ -735,9 +789,9 @@ void WriteGuides(uint2 px, SurfHit s, float3 V, bool emitter, float3 tint = 1, f
         oSpecular[px] = float4(saturate(spec * tint + specAdd), 1);
         oNormRgh[px] = float4(s.N, rgh);
     }
-    oDepth[px] = dot(s.P - camPos, camFwd); oExpZ[px] = mul(float4(s.P, 1), prevViewProj).w;
+    oDepth[px] = dot(s.P - camPos, camFwd); oExpZ[px] = mul(float4(s.prevP, 1), prevViewProj).w;
     float2 cur = ProjectToPixel(viewProj, s.P, uint2(renderW, renderH));
-    float2 prv = ProjectToPixel(prevViewProj, s.P, uint2(renderW, renderH));
+    float2 prv = ProjectToPixel(prevViewProj, s.prevP, uint2(renderW, renderH));
     oMotion[px] = prv - cur;
 }
 
@@ -755,6 +809,7 @@ void WriteSkyGuides(uint2 px, float3 dir, float3 tint = 1)
 void WriteGuidesPsr(uint2 px, SurfHit s, float3 d, uint seed)
 {
     float3 tint = 1; float specAdd = 0;
+    SurfHit s0 = s; float3 d0 = d;
     for (uint i = 0; i < 8; ++i)
     {
         if (!IsGlass(s, PSR_ALPHA)) break;
@@ -774,6 +829,8 @@ void WriteGuidesPsr(uint2 px, SurfHit s, float3 d, uint seed)
         Hit h = TraceRay(o, nd, 1e4, seed + i);
         if (!h.hit) { WriteSkyGuides(px, nd, saturate(tint)); return; }
         s = Shade(h, nd, 0);
+        // total internal reflection can fold the chain back towards/behind the camera: keep the glass surface itself as primary
+        if (dot(s.P - camPos, camFwd) <= dot(s0.P - camPos, camFwd) || mul(float4(s.prevP, 1), prevViewProj).w <= 1e-3) { WriteGuides(px, s0, -d0, false); return; }
         if (s.transmission > 0 && !s.thin && !s.front) tint *= exp(-s.sigma * h.t);
         d = nd;
     }
@@ -910,7 +967,9 @@ void PT(uint3 tid : SV_DispatchThreadID)
                     uint2 li = gTriInfo.Load2(lt * 8);
                     Material lm = LoadMat(li.x);
                     float3 Le = lm.emission;
-                    if (lm.texEmis >= 0) Le *= SampleTexL(lm.texEmis, t.t0 * b0 + t.t1 * b1 + t.t2 * b2, 2).rgb;
+                    float2 luv = MatUV(lm, t.t0 * b0 + t.t1 * b1 + t.t2 * b2);
+                    if (lm.texEmis >= 0) Le *= SampleTexL(lm.texEmis, luv, 2).rgb;
+                    if (lm.video != 0 && (lm.flags & MAT_VIDEO_EMIS)) Le *= VideoPattern(lm.video, luv, lm.videoT, 0);
                     if (any(Le > 0))
                     {
                         float3 fCos; float pb; EvalBsdf(su, s.N, V, L, fCos, pb);
