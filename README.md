@@ -99,9 +99,12 @@ times the pixel count of anything in the training set) the same comparison reads
 27.47 -> 29.20 dB and 30.53 -> 31.54 dB, ghost error -11 % and -7 %, wide-band
 low-frequency error -25 % and -21 %:
 
-![Dynamic scenes, reference vs. both defaults](compare_dynamic_scenes.png)
+![bl_bedroom at 768x432: reference, v4st3, v5anch3 at three frames](compare_dynamic_scenes.png)
 
-![Same frames at 1:1, moving objects and edges](compare_dynamic_crop.png)
+The kitchen dump at 1:1 (no resampling), cut on the moving object, the tile
+joints and the wood grain:
+
+![bl_kitchen at 1:1: reference, v4st3, v5anch3](compare_dynamic_crop.png)
 
 One number does move the wrong way and is left as it is rather than re-tuned: the
 hq static flicker metric goes from 0.00055 to 0.00165. On real frames it does not
