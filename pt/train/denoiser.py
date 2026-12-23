@@ -4,6 +4,20 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+# Hard VRAM cap (the 12 GB card is shared with the desktop): the driver's sysmem fallback otherwise spills an over-allocating job into
+# system RAM, which thrashed and froze the whole machine. With the cap PyTorch raises a clean CUDA OOM instead. PT_GPU_FRAC overrides.
+if torch.cuda.is_available():
+    torch.cuda.set_per_process_memory_fraction(float(os.environ.get('PT_GPU_FRAC', '0.75')))
+    # one GPU job at a time: a second process (concurrent eval / benchmark) is what pushed the card over the limit. PT_GPU_SHARED=1 opts out
+    # (CPU-only use such as exporting a checkpoint). The lock is released automatically when the process exits.
+    if os.environ.get('PT_GPU_SHARED') != '1':
+        import msvcrt, sys
+        _gpu_lock = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.gpu.lock'), 'a+')
+        try:
+            msvcrt.locking(_gpu_lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            sys.exit('another GPU training/eval job is running (train/.gpu.lock) - wait for it, or set PT_GPU_SHARED=1 for CPU-only use')
+
 FIX = 0  # inference-time history fixes (mirrors DnPrep p27): bit0 = 4-tap same-surface history, bit1 = speed-adaptive history clip
 LAST_DIS = None
 IN_CLAMP = None  # cap each (1-spp) input sample's max channel, like the renderer's clampMax (tfsr: 16 = the reference cap)
@@ -70,7 +84,7 @@ def _gather(img, idx):
     return img.gather(2, idx.reshape(B, 1, -1).expand(-1, C, -1)).reshape(B, C, h, w)
 
 
-def prep(cat, jit, hist, guide, reset, dw, dh, feat=None, rmode=False):
+def prep(cat, jit, hist, guide, reset, dw, dh, feat=None, rmode=False, hard_last=False):
     # rmode (transformer-SR): one output per render pixel at its own jittered sample position instead of one per display pixel
     B, _, rh, rw = cat.shape
     dev = cat.device
@@ -148,7 +162,11 @@ def prep(cat, jit, hist, guide, reset, dw, dh, feat=None, rmode=False):
         spd = torch.sqrt((mv[:, 0] * dw / rw) ** 2 + (mv[:, 1] * dh / rh) ** 2).unsqueeze(1)
         kk = (4.0 - 2.5 * ((spd - 2.0) / 6.0).clamp(0, 1)) * (2.0 if FIX & 8 else 1.0)
         h = torch.where(spd > 2.0, torch.maximum(torch.minimum(h, m1 + kk * sd), m1 - kk * sd), h)
-    fw = fw * (inb * (1 - dmis) * (1 - nmis))  # drop recurrent features that were warped from a different surface (disocclusion)
+    if hard_last:  # v7 frame count: binary validity (a soft factor would decay the count every frame)
+        hv_ = (inb > 0.5) & (dmis < 0.5) & (nmis < 0.5)
+        fw = torch.cat([fw[:, :-1] * (inb * (1 - dmis) * (1 - nmis)), fw[:, -1:] * hv_.float()], 1)
+    else:
+        fw = fw * (inb * (1 - dmis) * (1 - nmis))  # drop recurrent features that were warped from a different surface (disocclusion)
     if reset:
         h = cur; inb = torch.zeros_like(inb); dmis = torch.ones_like(dmis); nmis = torch.ones_like(nmis); fw = torch.zeros_like(fw)
     mvm = (torch.sqrt((mv[:, 0] * dw / rw) ** 2 + (mv[:, 1] * dh / rh) ** 2) / 8.0).clamp(0, 1).unsqueeze(1)
@@ -458,8 +476,12 @@ def step_any(net, cat, jit, st, reset, dw, dh):
 def _conv_blob(conv):
     w = conv.weight.detach().cpu().float()
     co, ci = w.shape[:2]
+    b = conv.bias.detach().cpu().float()
+    pc, pi = -co % 4, -ci % 4  # zero-pad channels to a multiple of 4 (e.g. 45-ch aa head)
+    if pc or pi:
+        w = torch.nn.functional.pad(w, (0, 0, 0, 0, 0, pi, 0, pc)); b = torch.nn.functional.pad(b, (0, pc)); co, ci = co + pc, ci + pi
     w = w.reshape(co // 4, 4, ci // 4, 4, 3, 3).permute(0, 4, 5, 2, 1, 3).contiguous()
-    return [w.numpy().reshape(-1), conv.bias.detach().cpu().float().numpy().reshape(-1)]
+    return [w.numpy().reshape(-1), b.numpy().reshape(-1)]
 
 
 def export_tf(net, path):
@@ -489,7 +511,117 @@ SLAYERS = [(32, 16, 1), (16, 16, 1), (16, 32, 2), (32, 64, 2), (64, 64, 2), (64,
 # wide full-res head (v4): c9 48->32, extra 32->32 display-res conv, 32->24 output (c11)
 SLAYERS_W = SLAYERS[:9] + [(48, 32, 1), (32, 32, 1), (32, 24, 1)]
 SSHIFT = [0, 4, 2, 6]
+DEEP_LAYERS = [(64, 96, 2), (96, 128, 2), (128, 128, 1), (224, 96, 1), (160, 64, 1)]
 SOUT = 24
+# v6 "afk": learned-affinity a-trous filter of the albedo-demodulated current frame (single-frame / cold-start smoothness).
+# Render-res head (u0 16 ch + render-res X channels 4..19 = 4 float4 planes -> 24 -> 20): 8 affinity features, 5 per-level bandwidths, 5 per-level centre
+# logits, 2 unused. 5 cascaded 5x5 levels with dilation 1..16 (reach 62 render px); every level output is remodulated at
+# display res and becomes one more KPN candidate (output channels 22..26 of the widened 28-channel display head).
+AF_LEV = 5
+AF_FEAT = 8
+AF_LAYERS = [(32, 24, 1), (24, 20, 1)]
+AF_H = (1 / 16, 1 / 4, 3 / 8, 1 / 4, 1 / 16)
+AF_ALB_MIN = 0.02
+SOUT_A = 28
+# --est: extra KPN candidates, 24:27 direct log1p radiance, 27:30 log1p irradiance (x display-res albedo), 30:32 their weight logits
+SOUT_E = 32
+est_base = lambda afk: SOUT_A if afk else 24  # --est channels start after the afk logits when both are on
+# --aa (v9, requires --est): 9 logits (est_base + 8 ..) of a per-display-pixel 3x3 render-sample resampling kernel, added to a
+# bilinear-tent prior. The afk levels are remodulated with each sample's own albedo at render res and resampled with it; the
+# demod estimate uses the resampled albedo. Lets cold frames place edges between samples (anti-aliasing) instead of
+# inheriting the nearest-sample staircase of the point-sampled display albedo.
+AA_R = 1  # resampling kernel radius in render samples: 1 = 3x3 (v9), 2 = 5x5 (v10)
+AA_SIG = None  # None: bilinear-tent prior (v9); else Gaussian prior with this sigma in render px
+AA_N = 9
+AA_PEN = None  # set by step_sr: per-pixel kernel-spread shortfall vs. the prior on cold pixels (training regulariser)
+
+
+AA_EDGE = None  # (sigma across, max sigma along, strength knee): edge-directed anisotropic Gaussian prior (v10)
+
+
+def set_aa(r, sig=None, edge=None):
+    global AA_R, AA_SIG, AA_N, AA_EDGE
+    AA_R, AA_SIG, AA_N, AA_EDGE = r, sig, (2 * r + 1) ** 2, edge
+
+
+def aa_orient(cat):
+    # render-res edge orientation from the noise-free guides (log albedo, normal, log depth): smoothed structure tensor ->
+    # unit gradient direction (nx, ny) and an edge weight in [0,1] (= strength * anisotropy) [B,3,rh,rw]
+    alb = torch.log((cat[:, 3:6] + cat[:, 6:9]).clamp(min=0) + 0.02)
+    dep = torch.log(cat[:, 13:14].clamp(1e-3, 1e4))
+    g = torch.cat([alb, cat[:, 9:12], 4.0 * dep], 1)
+    gp = F.pad(g, (1, 1, 1, 1), mode='replicate')
+    gx = ((gp[..., 1:-1, 2:] - gp[..., 1:-1, :-2]) * 0.5).clamp(-1, 1); gy = ((gp[..., 2:, 1:-1] - gp[..., :-2, 1:-1]) * 0.5).clamp(-1, 1)
+    J = torch.stack([(gx * gx).sum(1), (gx * gy).sum(1), (gy * gy).sum(1)], 1)
+    J = F.avg_pool2d(F.pad(J, (1, 1, 1, 1), mode='replicate'), 3, 1)
+    a, b, c = J[:, 0], J[:, 1], J[:, 2]
+    tr = a + c; disc = torch.sqrt(((a - c) * 0.5) ** 2 + b * b + 1e-12)
+    th = 0.5 * torch.atan2(2 * b, a - c)
+    l1 = tr * 0.5 + disc
+    w = (2 * disc / (tr + 1e-6)) * (l1 / (l1 + AA_EDGE[2]))
+    return torch.stack([torch.cos(th), torch.sin(th), w], 1)
+NO_SAMPLES = False  # diagnosis: drop the 9 raw-sample KPN candidates
+# v7 "rf": recurrent filtered history. The learned a-trous filter runs at display res on the albedo-demodulated
+# temporal blend A (history + current candidates); its output is both the frame and the next frame's history.
+# Display head (48 ch): 0..21 as before, 22..29 affinity features, 30..34 per-level bandwidths, 35..39 per-level
+# centre logits, 40..45 level-mix logits (A, F1..F5). Edge stopping also uses the noise-free guides (normal, relative
+# depth, albedo) with learned per-level strengths (rfg, log scale). A hidden 9th state channel (not a net input) carries
+# the per-pixel accumulated frame count s = n / (n + 1) (warped with the history, 0 on disocclusion); the level-mix
+# logits of F1..F5 are shifted by rfb * log(n) (learned per level).
+SOUT_R = 48
+RF_F, RF_BW, RF_CW, RF_MIX = 22, 30, 35, 40
+RF_NMAX = 255.0
+RF_G0 = (32.0, 20.0, 20.0)  # initial normal / depth / albedo edge-stopping strengths
+
+
+def af_filter(L, a):
+    # L [B,3,H,W] linear demodulated radiance, a [B,20,H,W] affinity head -> list of AF_LEV filtered images (edge clamp)
+    # (the 25 taps of a level are gathered with unfold: ~3x faster than a per-tap loop, mirrors dn.hlsl DnAfLevel)
+    f = a[:, 0:AF_FEAT]; bw = F.softplus(a[:, AF_FEAT:AF_FEAT + AF_LEV]); cw = a[:, AF_FEAT + AF_LEV:AF_FEAT + 2 * AF_LEV].clamp(-6, 6)
+    B, _, H, W = L.shape
+    h = torch.tensor(AF_H, device=L.device, dtype=L.dtype); k2 = (h.view(5, 1) * h.view(1, 5)).reshape(1, 25, 1, 1)
+    ctr = torch.zeros(1, 25, 1, 1, device=L.device, dtype=L.dtype); ctr[0, 12] = 1
+    def level(x, f, b, c, d):
+        fp = F.unfold(F.pad(f, (2 * d,) * 4, mode='replicate'), 5, dilation=d).view(B, AF_FEAT, 25, H, W)
+        xp = F.unfold(F.pad(x, (2 * d,) * 4, mode='replicate'), 5, dilation=d).view(B, 3, 25, H, W)
+        w = k2 * torch.exp(-b * ((fp - f.unsqueeze(2)) ** 2).sum(1) + ctr * c)
+        return (w.unsqueeze(1) * xp).sum(2) / w.sum(1, keepdim=True)
+    # training: each level is checkpointed on its own, so a backward recompute holds one level's 25-tap intermediates, not all five
+    ck = torch.is_grad_enabled() and a.requires_grad
+    if ck: from torch.utils.checkpoint import checkpoint
+    outs = []; x = L
+    for l in range(AF_LEV):
+        args_ = (x, f, bw[:, l:l + 1], cw[:, l:l + 1], 1 << l)
+        x = checkpoint(level, *args_, use_reentrant=False) if ck else level(*args_)
+        outs.append(x)
+    return outs
+
+
+def rf_filter(L, a, g, gp):
+    # L [B,3,H,W] demodulated blend, a [B,18,H,W] (8 features, 5 bandwidths, 5 centre logits), g [B,7,H,W] guides
+    # (normal, depth, albedo), gp [3,AF_LEV] log edge-stopping strengths -> list of AF_LEV cascaded levels
+    f = a[:, 0:AF_FEAT]; bw = F.softplus(a[:, AF_FEAT:AF_FEAT + AF_LEV]); cw = a[:, AF_FEAT + AF_LEV:AF_FEAT + 2 * AF_LEV].clamp(-6, 6)
+    gs = gp.exp()
+    B, _, H, W = L.shape
+    h = torch.tensor(AF_H, device=L.device, dtype=L.dtype); k2 = (h.view(5, 1) * h.view(1, 5)).reshape(1, 25, 1, 1)
+    ctr = torch.zeros(1, 25, 1, 1, device=L.device, dtype=L.dtype); ctr[0, 12] = 1
+    def level(x, f, g, b, c, gl, d):
+        un = lambda t: F.unfold(F.pad(t, (2 * d,) * 4, mode='replicate'), 5, dilation=d).view(B, t.shape[1], 25, H, W)
+        fp = un(f); gq = un(g); xp = un(x)
+        e = b * ((fp - f.unsqueeze(2)) ** 2).sum(1)
+        e = e + gl[0] * (1 - (gq[:, 0:3] * g[:, 0:3].unsqueeze(2)).sum(1))
+        e = e + gl[1] * (gq[:, 3] - g[:, 3:4]).abs() / (g[:, 3:4].clamp(min=1e-3) * d)
+        e = e + gl[2] * ((gq[:, 4:7] - g[:, 4:7].unsqueeze(2)) ** 2).sum(1)
+        w = k2 * torch.exp(-e + ctr * c)
+        return (w.unsqueeze(1) * xp).sum(2) / w.sum(1, keepdim=True)
+    ck = torch.is_grad_enabled() and (a.requires_grad or L.requires_grad)
+    if ck: from torch.utils.checkpoint import checkpoint
+    outs = []; x = L
+    for l in range(AF_LEV):
+        args_ = (x, f, g, bw[:, l:l + 1], cw[:, l:l + 1], gs[:, l], 1 << l)
+        x = checkpoint(level, *args_, use_reentrant=False) if ck else level(*args_)
+        outs.append(x)
+    return outs
 
 
 def up2(x, h, w):
@@ -511,15 +643,57 @@ def sr_grid(jit, rw, rh, dw, dh):
 
 
 class TNetSR(nn.Module):
-    def __init__(self, wide=True):
+    def __init__(self, wide=True, afk=False, rf=False, deep=False, est=False, aa=False):
         super().__init__()
-        self.wide = wide
-        self.convs = nn.ModuleList([nn.Conv2d(ci, co, 3, stride=s, padding=1) for ci, co, s in (SLAYERS_W if wide else SLAYERS)])
+        assert est or not aa
+        self.wide = wide; self.afk = afk; self.rf = rf; self.deep = deep; self.est = est; self.aa = aa
+        if deep:  # 1/8 -> 1/16 -> 1/32 and back (U-Net), added residually to the 1/8 global branch
+            self.dp = nn.ModuleList([nn.Conv2d(ci, co, 3, stride=s, padding=1) for ci, co, s in DEEP_LAYERS])
+            with torch.no_grad(): self.dp[-1].weight.mul_(0.1); self.dp[-1].bias.zero_()
+        lay = list(SLAYERS_W if wide else SLAYERS)
+        if afk: lay[-1] = (lay[-1][0], SOUT_A, 1)
+        if rf: lay[-1] = (lay[-1][0], SOUT_R, 1)
+        if est: lay[-1] = (lay[-1][0], est_base(afk) + 8 + (AA_N if aa else 0), 1)
+        self.convs = nn.ModuleList([nn.Conv2d(ci, co, 3, stride=s, padding=1) for ci, co, s in lay])
         self.blocks = nn.ModuleList([TfBlock(False) for _ in range(TBLOCKS)])
         for b, s in zip(self.blocks, SSHIFT): b.off = s
         with torch.no_grad():
             c = self.convs[-1]; c.weight.mul_(0.1); c.bias.zero_(); c.bias[3] = -1.0; c.bias[13:22] = -6.0
             c.weight[13:].zero_()
+            if afk: c.bias[22:22 + AF_LEV] = -2.0
+            if est: e0 = est_base(afk); c.bias[e0 + 6:e0 + 8] = -3.0
+            if aa: c.weight[est_base(afk) + 8:].zero_(); c.bias[est_base(afk) + 8:] = 0  # start from the bilinear prior
+            if rf: c.weight[22:].zero_(); c.bias[22:] = 0; c.bias[RF_MIX + 1:RF_MIX + 1 + AF_LEV] = -4.0
+        if rf:
+            self.rfg = nn.Parameter(torch.tensor(RF_G0).log().view(3, 1).repeat(1, AF_LEV))
+            self.rfb = nn.Parameter(torch.zeros(AF_LEV))
+        if afk:
+            self.af = nn.ModuleList([nn.Conv2d(ci, co, 3, stride=s, padding=1) for ci, co, s in AF_LAYERS])
+            with torch.no_grad():
+                a = self.af[-1]; a.weight.mul_(0.1); a.bias.zero_()
+
+    def afk_from(self, sd):
+        # warm start from a (wide) TNetSR checkpoint: everything copied, the display head widened 24 -> 28 with the new
+        # filter-candidate logits starting from a constant (they only take weight as the affinity filter becomes useful)
+        own = self.state_dict()
+        for k in own:
+            if k in sd and own[k].shape == sd[k].shape: own[k] = sd[k].clone()
+        n = len(self.convs) - 1
+        w = own[f'convs.{n}.weight']; b = own[f'convs.{n}.bias']
+        w[:22] = sd[f'convs.{n}.weight'][:22]; b[:22] = sd[f'convs.{n}.bias'][:22]; w[22:] = 0; b[22:] = 0; b[22:22 + AF_LEV] = -2.0
+        self.load_state_dict(own)
+
+    def rf_from(self, sd):
+        # warm start v7 from a wide TNetSR checkpoint: rows 0..21 of the display head copied, the filter starts nearly off
+        # (level-mix logits -4 vs 0 for the unfiltered blend), so the initial function is close to the warm start
+        own = self.state_dict()
+        for k in own:
+            if k in sd and own[k].shape == sd[k].shape: own[k] = sd[k].clone()
+        n = len(self.convs) - 1
+        w = own[f'convs.{n}.weight']; b = own[f'convs.{n}.bias']
+        w[:22] = sd[f'convs.{n}.weight'][:22]; b[:22] = sd[f'convs.{n}.bias'][:22]; w[22:] = 0; b[22:] = 0
+        b[RF_MIX + 1:RF_MIX + 1 + AF_LEV] = -4.0
+        self.load_state_dict(own)
 
     def from_v3(self, sd):
         # warm start from a TNet (v3) checkpoint: stem / blocks / decoder copied, global branch identity-initialised (contributes 0)
@@ -555,6 +729,10 @@ class TNetSR(nn.Module):
         d1 = F.relu(c[2](e0))
         t0 = c[3](d1)
         g = F.relu(c[5](F.relu(c[4](t0))))
+        if self.deep:
+            d = self.dp; g16 = F.relu(d[0](g)); g32 = F.relu(d[2](F.relu(d[1](g16))))
+            g16 = F.relu(d[3](torch.cat([up2(g32, g16.shape[2], g16.shape[3]), g16], 1)))
+            g = F.relu(g + d[4](torch.cat([up2(g16, g.shape[2], g.shape[3]), g], 1)))
         return e0, d1, c[6](torch.cat([up2(g, t0.shape[2], t0.shape[3]), t0], 1))
 
     def _dec(self, t, d1, e0, grid, xd):
@@ -564,7 +742,10 @@ class TNetSR(nn.Module):
         ud = F.grid_sample(u0, grid, mode='bilinear', padding_mode='border', align_corners=False)
         z = F.relu(c[9](torch.cat([ud, xd], 1)))
         if self.wide: z = F.relu(c[10](z))
-        return c[-1](z)
+        return c[-1](z), u0
+
+    def _af(self, u0, xr):
+        return self.af[1](F.relu(self.af[0](torch.cat([u0, xr[:, 4:20]], 1))))
 
     def forward(self, xr, xd, grid, prev=None, tp=None, hv=None, geo=None):
         from torch.utils.checkpoint import checkpoint
@@ -578,7 +759,10 @@ class TNetSR(nn.Module):
             xp = None if prev is None else prev[i]
             t = run(b, t, xp, tp, hv, geo)
         t = t.permute(0, 3, 1, 2)
-        return run(self._dec, t, d1, e0, grid, xd), toks
+        out, u0 = run(self._dec, t, d1, e0, grid, xd)
+        if self.afk:
+            self.aff = run(self._af, u0, xr)
+        return out, toks
 
 
 def kpn_samples(cat, jit, dw, dh):
@@ -591,10 +775,49 @@ def kpn_samples(cat, jit, dw, dh):
     return [_gather(cl, (iy + dy).clamp(0, rh - 1) * rw + (ix + dx).clamp(0, rw - 1)) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
 
 
+def aa_taps(jit, rw, rh, dw, dh, cat=None):
+    # (2R+1)^2 render samples around the one nearest to each display pixel: gather indices (N x [B,dh,dw]), the log prior
+    # [B,N,dh,dw] (bilinear tent, or a Gaussian of AA_SIG render px) and the squared sample-to-pixel-centre distance [B,N,dh,dw]
+    B = jit.shape[0]; dev = jit.device
+    ux = ((torch.arange(dw, device=dev, dtype=torch.float32) + 0.5).view(1, 1, dw) * (rw / dw) - jit[:, 0].view(B, 1, 1)).expand(B, dh, dw)
+    uy = ((torch.arange(dh, device=dev, dtype=torch.float32) + 0.5).view(1, dh, 1) * (rh / dh) - jit[:, 1].view(B, 1, 1)).expand(B, dh, dw)
+    ix = torch.floor(ux).clamp(0, rw - 1); iy = torch.floor(uy).clamp(0, rh - 1)
+    idx = []; pr = []; d2 = []; da = []
+    if AA_EDGE is not None:
+        ori = _gather(aa_orient(cat).reshape(B, 3, -1), (iy.long() * rw + ix.long()))
+        nx, ny, ew = ori[:, 0], ori[:, 1], ori[:, 2]
+        sa = AA_EDGE[0]; sb = sa + (AA_EDGE[1] - sa) * ew; aa_taps.ew = ew[:, None]
+    for dy in range(-AA_R, AA_R + 1):
+        for dx in range(-AA_R, AA_R + 1):
+            sx = (ix + dx).clamp(0, rw - 1); sy = (iy + dy).clamp(0, rh - 1)
+            idx.append(sy.long() * rw + sx.long())
+            ox = sx + 0.5 - ux; oy = sy + 0.5 - uy; d2.append(ox * ox + oy * oy)
+            if AA_EDGE is not None:
+                a_ = ox * nx + oy * ny; b_ = -ox * ny + oy * nx; da.append(b_ * b_)
+                pr.append(-a_ * a_ / (2 * sa * sa) - b_ * b_ / (2 * sb * sb))
+            elif AA_SIG is None:
+                pr.append(torch.log((1 - ox.abs()).clamp(min=0) * (1 - oy.abs()).clamp(min=0) + 1e-4))
+            else:
+                pr.append(-d2[-1] / (2 * AA_SIG * AA_SIG))
+    aa_taps.d2 = torch.stack(da if da else d2, 1)  # spread measure for the regulariser: along-edge distance^2 for the edge prior
+    return idx, torch.stack(pr, 1)
+
+
+def aa_resample(x, idx, K):
+    # x [B,C,rh,rw] render-res, K [B,N,dh,dw] normalised kernel -> [B,C,dh,dw]
+    xf = x.reshape(x.shape[0], x.shape[1], -1)
+    return sum(K[:, k:k + 1] * _gather(xf, i) for k, i in enumerate(idx))
+
+
 def step_sr(net, cat, jit, st, reset, dw, dh):
     B, _, rh, rw = cat.shape; dev = cat.device
-    XR, mvr, _, ezr = prep(cat, jit, st['hist'], st['guide'], reset, dw, dh, feat=st['feat'], rmode=True)
-    XD, _, _, _ = prep(cat, jit, st['hist'], st['guide'], reset, dw, dh, feat=st['feat'])  # last: sets LAST_DIS at display res
+    hl = getattr(net, 'rf', False)
+    if hl and st['feat'].shape[1] == TFEAT:  # v7: a hidden 9th state channel carries the frame count (warped with the features, not a net input)
+        st = dict(st, feat=torch.cat([st['feat'], torch.zeros_like(st['feat'][:, :1])], 1))
+    XR, mvr, _, ezr = prep(cat, jit, st['hist'], st['guide'], reset, dw, dh, feat=st['feat'], rmode=True, hard_last=hl)
+    XD, _, _, _ = prep(cat, jit, st['hist'], st['guide'], reset, dw, dh, feat=st['feat'], hard_last=hl)  # last: sets LAST_DIS at display res
+    if hl:
+        cw = XD[:, 24 + TFEAT:]; XR = XR[:, :24 + TFEAT]; XD = XD[:, :24 + TFEAT]
     m = mvr[:, :, ::4, ::4]
     th, tw = m.shape[2:]
     gx = (torch.arange(tw, device=dev, dtype=torch.float32) * 4).view(1, 1, tw); gy = (torch.arange(th, device=dev, dtype=torch.float32) * 4).view(1, th, 1)
@@ -605,21 +828,100 @@ def step_sr(net, cat, jit, st, reset, dw, dh):
     prev = None if (reset or st['toks'] is None or st.get('tgeo') is None) else st['toks']
     geo = {'tg': tg, 'tgp': st.get('tgeo'), 'ez': ezr[:, 0, ::4, ::4], 'vf': vf}
     out, toks = net(XR, XD, sr_grid(jit, rw, rh, dw, dh), prev, tp, hv, geo)
-    def kpn(out, XD):
-        src = [XD[:, 3:6], XD[:, 0:3] + out[:, 0:3]] + kpn_samples(cat, jit, dw, dh)
-        w = torch.cat([out[:, 3:4], out[:, 12:22]], 1).softmax(1)
-        return sum(w[:, k:k + 1] * s for k, s in enumerate(src)), w[:, 0:1]
+    if getattr(net, 'rf', False):
+        return _step_rf(net, out, toks, tg, cat, jit, XD, cw, dw, dh)
+    extra = []
+    if net.afk:
+        def filt(aff, cat, XD, jit, K=None, aidx=None):
+            alb = (cat[:, 3:6] + cat[:, 6:9]).clamp(min=AF_ALB_MIN)
+            lv = af_filter(cat[:, 0:3].clamp(min=0) / alb, aff)
+            if K is not None:
+                return tuple(torch.log1p(aa_resample(x * alb, aidx, K).clamp(min=0)) for x in lv)
+            g = sr_grid(jit, rw, rh, dw, dh); ad = (XD[:, 11:14] + XD[:, 14:17]).clamp(min=AF_ALB_MIN)
+            return tuple(torch.log1p((F.grid_sample(x, g, mode='bilinear', padding_mode='border', align_corners=False) * ad).clamp(min=0)) for x in lv)
+        extra = [net.aff]  # filtered inside kpn: under checkpointing only the 20-ch affinity map is kept per frame, the candidates are recomputed
+        net.aff = None
+    want_pen = getattr(net, 'aa', False) and (AA_SIG is not None or AA_EDGE is not None) and torch.is_grad_enabled()
+    def kpn(out, XD, *ex):
+        # the (2R+1)^2 taps / prior / kernel are built in here so that under checkpointing they are recomputed, not stored per frame
+        K = None; aidx = None; pen = out.new_zeros(())
+        if getattr(net, 'aa', False):
+            aidx, aprior = aa_taps(jit, rw, rh, dw, dh, cat)
+            a0 = est_base(net.afk) + 8
+            K = (aprior + out[:, a0:a0 + AA_N]).softmax(1)
+            if want_pen:  # cold pixels: along detected edges the kernel may reshape but not get narrower than the prior
+                cold = 1 - ((XD[:, 17:18] > 0.5) & (XD[:, 18:19] < 0.5) & (XD[:, 19:20] < 0.5)).float()
+                sp = (K * aa_taps.d2).sum(1, keepdim=True); sp0 = (aprior.softmax(1) * aa_taps.d2).sum(1, keepdim=True)
+                pen = ((sp0 - sp).clamp(min=0) * cold * (aa_taps.ew if AA_EDGE is not None else 1.0)).mean()
+        if ex: ex = filt(ex[0], cat, XD, jit, K, aidx)
+        src = [XD[:, 3:6], XD[:, 0:3] + out[:, 0:3]] + kpn_samples(cat, jit, dw, dh) + list(ex)
+        if net.est:
+            alb = (XD[:, 11:14] + XD[:, 14:17]).clamp(min=AF_ALB_MIN)
+            if K is not None: alb = aa_resample((cat[:, 3:6] + cat[:, 6:9]).clamp(min=AF_ALB_MIN), aidx, K)
+            e0 = est_base(net.afk)
+            src += [out[:, e0:e0 + 3], torch.log1p((alb * torch.expm1(out[:, e0 + 3:e0 + 6].clamp(max=12))).clamp(min=0))]
+        w = torch.cat([out[:, 3:4], out[:, 12:22]] + ([out[:, 22:22 + AF_LEV]] if ex else []) + ([out[:, e0 + 6:e0 + 8]] if net.est else []), 1)
+        if NO_SAMPLES == 'cold':  # raw samples only where the pixel has valid same-surface history (no speckle on cold / disoccluded pixels)
+            hvd = ((XD[:, 17:18] > 0.5) & (XD[:, 18:19] < 0.5) & (XD[:, 19:20] < 0.5)).float()
+            w = torch.cat([w[:, :2], w[:, 2:11] - 1e4 * (1 - hvd), w[:, 11:]], 1)
+        elif NO_SAMPLES: w = torch.cat([w[:, :2], w[:, 2:11] - 1e4, w[:, 11:]], 1)
+        w = w.softmax(1)
+        return sum(w[:, k:k + 1] * s for k, s in enumerate(src)), w[:, 0:1], pen
+    global AA_PEN
     if net.training and torch.is_grad_enabled():
         from torch.utils.checkpoint import checkpoint
-        y, a = checkpoint(kpn, out, XD, use_reentrant=False)
+        y, a, pen = checkpoint(kpn, out, XD, *extra, use_reentrant=False)
     else:
-        y, a = kpn(out, XD)
+        y, a, pen = kpn(out, XD, *extra)
+    AA_PEN = pen if want_pen else None
     return y, {'hist': y, 'guide': torch.cat([XD[:, 10:11] * 10.0, XD[:, 6:9]], 1), 'feat': torch.tanh(out[:, 4:4 + TFEAT]), 'toks': toks, 'tgeo': tg, 'alpha': a}, XD
 
 
+def rf_count(cw):
+    # accumulated frame count n after this frame from the warped hidden state s = n / (n + 1) (0 = no history) -> (n, s)
+    sw = cw.clamp(0, RF_NMAX / (RF_NMAX + 1))
+    n = (sw / (1 - sw) + 1).clamp(max=RF_NMAX)
+    return n, n / (n + 1)
+
+
+def _step_rf(net, out, toks, tg, cat, jit, XD, cw, dw, dh):
+    n, sc = rf_count(cw)
+    B, _, rh, rw = cat.shape
+    def kpn(out, XD, ln):
+        src = [XD[:, 3:6], XD[:, 0:3] + out[:, 0:3]] + kpn_samples(cat, jit, dw, dh)
+        w = torch.cat([out[:, 3:4], out[:, 12:22]], 1).softmax(1)
+        A = sum(w[:, k:k + 1] * s for k, s in enumerate(src))
+        alb = (XD[:, 11:14] + XD[:, 14:17]).clamp(min=AF_ALB_MIN)
+        L = torch.expm1(A).clamp(min=0) / alb
+        g = torch.cat([XD[:, 6:9], XD[:, 10:11], XD[:, 11:14] + XD[:, 14:17]], 1)
+        lv = rf_filter(L, out[:, RF_F:RF_MIX], g, net.rfg)
+        ml = out[:, RF_MIX:RF_MIX + 1 + AF_LEV]  # level-mix logits, the filtered levels shifted by a learned multiple of log(frame count)
+        m = torch.cat([ml[:, :1], ml[:, 1:] + net.rfb.view(1, AF_LEV, 1, 1) * ln], 1).softmax(1)
+        Fd = m[:, 0:1] * L + sum(m[:, k + 1:k + 2] * x for k, x in enumerate(lv))
+        return torch.log1p(Fd * alb), w[:, 0:1]
+    if net.training and torch.is_grad_enabled():
+        from torch.utils.checkpoint import checkpoint
+        y, a = checkpoint(kpn, out, XD, torch.log(n), use_reentrant=False)
+    else:
+        y, a = kpn(out, XD, torch.log(n))
+    feat = torch.cat([torch.tanh(out[:, 4:4 + TFEAT]), sc], 1)
+    return y, {'hist': y, 'guide': torch.cat([XD[:, 10:11] * 10.0, XD[:, 6:9]], 1), 'feat': feat, 'toks': toks, 'tgeo': tg, 'alpha': a}, XD
+
+
 def tfsr_for(sd):
-    return TNetSR(wide='convs.11.weight' in sd)
+    no = sd['convs.11.weight'].shape[0] if 'convs.11.weight' in sd else 0; eb = est_base('af.0.weight' in sd)
+    na = no - eb - 8
+    if na == 25: set_aa(2, AA_SIG, AA_EDGE if AA_EDGE is not None else (0.4, 1.2, 0.01))
+    elif na == 9: set_aa(1, None)
+    return TNetSR(wide='convs.11.weight' in sd, afk='af.0.weight' in sd, rf='rfg' in sd, deep='dp.0.weight' in sd, est=no in (eb + 8, eb + 8 + 9, eb + 8 + 25), aa=na in (9, 25))
 
 
 def export_tfsr(net, path):
     export_tf(net, path)  # same format: conv blobs (11 layers) followed by the 4 transformer blocks
+    if net.afk:  # v6: the affinity-head convs are appended after the transformer blocks
+        with open(path, 'ab') as fo:
+            np.concatenate([p for c in net.af for p in _conv_blob(c)]).astype(np.float32).tofile(fo)
+    if getattr(net, 'rf', False):  # v7: the 3 x AF_LEV edge-stopping strengths (already exponentiated) follow the transformer blocks
+        with open(path, 'ab') as fo:
+            net.rfg.detach().exp().cpu().numpy().astype(np.float32).reshape(-1).tofile(fo)
+            net.rfb.detach().cpu().numpy().astype(np.float32).reshape(-1).tofile(fo)  # then the AF_LEV log-count mix slopes

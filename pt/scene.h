@@ -753,10 +753,12 @@ struct Placer {
 };
 
 // Collision-aware random camera paths for arbitrary scenes. Classes: 0 static, 1 slow, 2 medium, 3 fast, 4 mouse-look fast (30 FPS); orbit = look at a surface point while circling it.
-static std::vector<Pose> GenTrajScene(const Placer& pl, int seed, int seq, int frames, bool forceFast, int orbitMode, int& cls, bool& orbit) {
+// slow: long, gentle walks / orbits (classes 1-2, targets re-drawn every 48 frames) for long-horizon temporal-stability training
+static std::vector<Pose> GenTrajScene(const Placer& pl, int seed, int seq, int frames, bool forceFast, int orbitMode, int& cls, bool& orbit, bool slow = false) {
     SRng r((uint32_t)(seed * 7919 + seq * 104729 + 12345));
     float u = r.F(); cls = u < 0.2f ? 0 : u < 0.45f ? 1 : u < 0.8f ? 2 : 3;
     if (forceFast || r.F() < 0.15f) cls = 4;
+    if (slow) cls = r.F() < 0.6f ? 1 : 2;
     orbit = orbitMode == 1 || (orbitMode < 0 && cls > 0 && r.F() < (pl.focusR > 0 ? 0.8f : 0.3f));
     const bool fast = cls == 4;
     const float lin[5] = { 0, 0.3f, 1.2f, 3.0f, 2.5f }, ang[5] = { 0, 0.1f, 0.4f, 1.0f, 3.0f };
@@ -770,7 +772,7 @@ static std::vector<Pose> GenTrajScene(const Placer& pl, int seed, int seq, int f
         const float orb[5] = { 0, 0.15f, 0.5f, 1.2f, 2.5f };
         float thr = 0, elr = 0, rdr = 0, tthr = 0, telr = 0, trdr = 0, ox = 0, oy = 0, oz = 0, tox = 0, toy = 0, toz = 0;
         for (int fr = 0; fr < frames; ++fr) {
-            if (fr % (fast ? 12 : 24) == 0) {
+            if (fr % (fast ? 12 : slow ? 48 : 24) == 0) {
                 tthr = orb[cls] * r.R(-1, 1); telr = orb[cls] * r.R(-0.3f, 0.3f); trdr = orb[cls] * r.R(-0.5f, 0.5f) * rad * 0.5f;
                 if (fast && r.F() < 0.3f) tthr = telr = trdr = 0;
                 float w = cls ? std::min(0.5f, rad * 0.15f) : 0.f; tox = r.R(-w, w); toy = r.R(-w, w); toz = r.R(-w, w);
@@ -790,7 +792,7 @@ static std::vector<Pose> GenTrajScene(const Placer& pl, int seed, int seq, int f
     XMFLOAT3 v = {}; float yawRate = 0, pitchRate = 0, tv[3] = {}, tyr = 0, tpr = 0;
     for (int fr = 0; fr < frames; ++fr) {
         out.push_back({ p.x, p.y, p.z, yaw, pitch });
-        if (fr % (fast ? 12 : 24) == 0) {
+        if (fr % (fast ? 12 : slow ? 48 : 24) == 0) {
             float sp = lin[cls] * (fast ? r.R(0.0f, 1.0f) : r.R(0.5f, 1.3f)), th = r.R(0, 6.283f), ph = r.R(-0.4f, 0.4f);
             if (cls && r.F() < 0.6f) th = yaw - XM_PIDIV2 + r.R(-0.8f, 0.8f); // mostly walk roughly forward
             tv[0] = sp * cosf(th) * cosf(ph); tv[1] = sp * sinf(ph) * 0.5f; tv[2] = sp * sinf(th) * cosf(ph);

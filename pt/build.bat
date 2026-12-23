@@ -20,7 +20,7 @@ for %%E in (SvTemporal SvVariance SvAtrous SvModulate FsrEasu FsrRcas SvTaa) do 
 rem Pure-compute BVH fallback: must not require SPV_KHR_ray_query.
 "%DXC%" -nologo -spirv -fspv-target-env=vulkan1.2 -fspv-extension=SPV_EXT_descriptor_indexing -DUSE_SW_BVH=1 -T cs_6_5 -E PT -O3 -Fo "%OUT%\PT_sw.spv" "%ROOT%pt.hlsl" || exit /b 1
 "%DXC%" -nologo -spirv -fspv-target-env=vulkan1.2 -fspv-extension=SPV_EXT_descriptor_indexing -DUSE_SW_BVH=1 -T cs_6_5 -E Tonemap -O3 -Fo "%OUT%\Tonemap_sw.spv" "%ROOT%pt.hlsl" || exit /b 1
-for %%E in (DnPrep DnConv DnFinal DnFinalSR DnTfQKV DnTfAttn DnTfMLP) do "%DXC%" -nologo -spirv -fspv-target-env=vulkan1.2 -T cs_6_5 -E %%E -O3 -Fo "%OUT%\%%E.spv" "%ROOT%dn.hlsl" || exit /b 1
+for %%E in (DnPrep DnConv DnFinal DnFinalSR DnFinalSR10 DnAfLevel DnTfQKV DnTfAttn DnTfMLP) do "%DXC%" -nologo -spirv -fspv-target-env=vulkan1.2 -T cs_6_5 -E %%E -O3 -Fo "%OUT%\%%E.spv" "%ROOT%dn.hlsl" || exit /b 1
 
 for %%E in (CONV CONV8 QKV ATTN MLP) do "%VULKAN_SDK%\Bin\glslangValidator.exe" --quiet --target-env vulkan1.3 -S comp -D%%E -o "%OUT%\DnMma%%E.spv" "%ROOT%dnmma.glsl" || exit /b 1
 

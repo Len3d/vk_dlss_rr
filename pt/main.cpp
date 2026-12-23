@@ -80,6 +80,7 @@ static std::vector<int> g_pressed;
 static bool g_quit;
 static bool g_liveCam = false;
 static float g_clampMax = 60.f, g_refClamp = 60.f, g_tfsrClamp = 16.f; static uint32_t g_spp = 1; static bool g_dither = true;
+static std::string g_tfsrModel = "denoiser_tfsr_v10.bin"; // transformer-SR weight file picked by --denoiser (tfsr / tfsr10); v10 is the default
 static float g_forceFrameMs = 0;
 static float g_testPathScale = 1.0f; // fraction of the fly-through path covered; <1 gives realistic sub-pixel-to-few-pixel per-frame motion
 static int g_denoiser = 5;          // 0 = conv U-Net, 1 = DLSS-RR, 2 = none (bilinear), 3 = transformer, 4 = SVGF + FSR1, 5 = transformer-SR (default)
@@ -94,6 +95,7 @@ static bool g_mma = true;          // fp16 tensor-core (VK_KHR_cooperative_matri
 static bool g_svTaa = true;        // SVGF + FSR1 only: jittered rendering + display-res temporal anti-aliasing (key Y, --no-svgf-taa)
 static uint32_t g_dnFix = 0;       // learned denoisers: bit0 = 4-tap same-surface history fetch, bit1 = speed-adaptive history clip (key G)
 static bool g_dumpFast = false;     // dump mode: fast mouse-look-like trajectories at 30 FPS
+static bool g_dumpSlow = false;     // dump mode: long, slow walks / orbits (classes 1-2)
 static bool g_dumpFocus = false;    // dump mode: trajectories that orbit and look at the (glossy / mirror) spheres
 static bool g_dumpStatic = false;   // dump mode: static camera (first pose held), one converged reference (1-frame ref file) shared by all frames
 static bool g_dumpReuseRef = false; // dump mode: keep existing s*_ref.bin / s*_meta.txt, only render the noisy inputs (e.g. extra scales)
@@ -172,9 +174,10 @@ public:
     Buf dnWT; bool dnTfOk = false, useTf = false; uint32_t dnPar = 0;
     uint32_t dnTWOff[8] = {}, dnTBOff[8] = {}, dnTBlk[4] = {}, dnOffTk = 0, dnOffQKV = 0, dnOffAtt = 0, dnOffTT[5] = {}, dnOffFeat = 0, dnOffKV[2][4] = {}, dnOffTG[2] = {};
     // transformer-SR (v4): render-resolution network with a learned upsampling KPN head (dn.hlsl DnFinalSR)
-    VkPipeline psoDnFinalSR = VK_NULL_HANDLE; Buf dnWS; bool dnSROk = false, useTfSR = false;
-    uint32_t srNL = 12; uint32_t dnSWOff[12] = {}, dnSBOff[12] = {}, dnSHOff[12] = {}, dnSBlk[4] = {}, dnSBlkH[4] = {};
+    VkPipeline psoDnFinalSR = VK_NULL_HANDLE, psoDnAfLevel = VK_NULL_HANDLE, psoDnFinalSR10 = VK_NULL_HANDLE; Buf dnWS; bool dnSROk = false, useTfSR = false;
+    uint32_t srNL = 12; uint32_t dnSWOff[14] = {}, dnSBOff[14] = {}, dnSHOff[14] = {}, dnSBlk[4] = {}, dnSBlkH[4] = {};
     uint32_t srXR = 0, srTA = 0, srE0 = 0, srD1 = 0, srT0 = 0, srG4 = 0, srG = 0, srU1 = 0, srU0 = 0, srZ = 0, srZ2 = 0;
+    bool srAfk = false, srAA = false; uint32_t srAH = 0, srAF = 0, srLv = 0; // v6 affinity levels / v10 learned 5x5 resampling kernel
     Buf dnPool, dnW; bool dnWeightsOk = false; bool useCustom = false, noDn = false;
     struct DnPC { uint32_t v[28]; };
     struct DnLayer { uint32_t cinB, coutB; };
@@ -568,6 +571,7 @@ public:
                 Check(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pso), file); vkDestroyShaderModule(dev, sm, nullptr);
             };
             mkd("DnPrep.spv", "DnPrep", psoDnPrep); mkd("DnConv.spv", "DnConv", psoDnConv); mkd("DnFinal.spv", "DnFinal", psoDnFinal); mkd("DnFinalSR.spv", "DnFinalSR", psoDnFinalSR);
+            mkd("DnFinalSR10.spv", "DnFinalSR10", psoDnFinalSR10); mkd("DnAfLevel.spv", "DnAfLevel", psoDnAfLevel);
             mkd("DnTfQKV.spv", "DnTfQKV", psoTfQKV); mkd("DnTfAttn.spv", "DnTfAttn", psoTfAttn); mkd("DnTfMLP.spv", "DnTfMLP", psoTfMLP);
             if (mmaOk) {
                 auto mkm = [&](const char* file, VkPipeline& pso, uint32_t nt) {
@@ -1110,19 +1114,32 @@ public:
     static constexpr uint32_t kSCoutw[12] = { 4, 4, 8, 16, 16, 16, 16, 8, 4, 8, 8, 6 };
     static constexpr uint32_t kSPAn[11] = { 8, 4, 4, 8, 16, 16, 16, 16, 8, 4, 4 }, kSPBn[11] = { 0, 0, 0, 0, 0, 0, 16, 8, 4, 8, 0 };
     static constexpr uint32_t kSCoutn[11] = { 4, 4, 8, 16, 16, 16, 16, 8, 4, 4, 6 };
+    // v6 "afk": wide head with 7 output planes (24 KPN channels + the affinity-head offsets/logits) and two more conv layers
+    // (12/13) that predict the learned-affinity filter (dn.hlsl DnAfLevel). Bands / centre logits follow the transformer blocks.
+    static constexpr uint32_t kSPAa[14] = { 8, 4, 4, 8, 16, 16, 16, 16, 8, 4, 8, 8, 4, 6 }, kSPBa[14] = { 0, 0, 0, 0, 0, 0, 16, 8, 4, 8, 0, 0, 4, 0 };
+    static constexpr uint32_t kSCouta[14] = { 4, 4, 8, 16, 16, 16, 16, 8, 4, 8, 8, 7, 6, 5 };
+    // v10 "afk + est + aa": 61-channel display head (28 afk/est-logit channels + 8 est + 25 kernel logits, zero-padded to 64 = 16 float4
+    // planes). Adds the est candidates and the 5x5 edge-directed resampling kernel of dn.hlsl DnFinalSR10 (train/denoiser.py --est --aa --aa-r 2)
+    static constexpr uint32_t kSCouta10[14] = { 4, 4, 8, 16, 16, 16, 16, 8, 4, 8, 8, 16, 6, 5 };
     const uint32_t* kSPA = kSPAw; const uint32_t* kSPB = kSPBw; const uint32_t* kSCout = kSCoutw;
     void LoadDnTfSRWeights(const std::string& path) {
         std::vector<uint8_t> data; FILE* f = nullptr; fopen_s(&f, path.c_str(), "rb");
         if (f) { fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); data.resize(n); fread(data.data(), 1, n, f); fclose(f); }
-        auto layout = [&](bool wide) {
-            srNL = wide ? 12 : 11; kSPA = wide ? kSPAw : kSPAn; kSPB = wide ? kSPBw : kSPBn; kSCout = wide ? kSCoutw : kSCoutn;
+        auto layout = [&](int mode) {  // 0 narrow, 1 wide, 2 wide + affinity filter (v6), 3 v10 (afk + est + aa)
+            const bool wide = mode > 0; srAfk = mode == 2 || mode == 3; srAA = mode == 3;
+            srNL = wide ? 12 : 11; kSPA = srAfk ? kSPAa : wide ? kSPAw : kSPAn; kSPB = srAfk ? kSPBa : wide ? kSPBw : kSPBn;
+            kSCout = srAA ? kSCouta10 : srAfk ? kSCouta : wide ? kSCoutw : kSCoutn;
             uint32_t off = 0;
-            for (uint32_t l = 0; l < srNL; ++l) { dnSWOff[l] = off; off += kSCout[l] * 9 * (kSPA[l] + kSPB[l]) * 4; dnSBOff[l] = off; off += kSCout[l]; }
+            auto cv = [&](uint32_t l) { dnSWOff[l] = off; off += kSCout[l] * 9 * (kSPA[l] + kSPB[l]) * 4; dnSBOff[l] = off; off += kSCout[l]; };
+            for (uint32_t l = 0; l < srNL; ++l) cv(l);
             for (int b = 0; b < 4; ++b) { dnSBlk[b] = off; off += kTBlockF4; }
+            if (srAfk) { cv(12); cv(13); }
             return (size_t)off * 16;
         };
-        size_t total = layout(false);
-        if (data.size() != total) total = layout(true);
+        size_t total = layout(0);
+        if (data.size() != total) total = layout(1);
+        if (data.size() != total) total = layout(2);
+        if (data.size() != total) total = layout(3);
         dnSROk = data.size() == total;
         if (f && !dnSROk) printf("WARNING: %s has size %zu, expected %zu - ignoring.\n", path.c_str(), data.size(), total);
         if (!dnSROk) data.assign(total, 0);
@@ -1132,9 +1149,11 @@ public:
             const uint32_t bf = dnSBlk[b] * 4; dnSBlkH[b] = base + (uint32_t)h.size();
             PackT(F, bf + 128, 192, 64, h); PackT(F, bf + 13520, 64, 64, h); PackT(F, bf + 17808, 128, 64, h); PackT(F, bf + 26128, 64, 128, h);
         }
+        if (srAfk) for (uint32_t l = 12; l < 14; ++l) { dnSHOff[l] = base + (uint32_t)h.size(); PackConv(F, dnSWOff[l], kSPA[l], kSPB[l], kSCout[l], h); }
         AppendHalves(data, h);
         FreeBuf(dnWS); dnWS = Upload(data, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        if (dnSROk) printf("Loaded transformer-SR denoiser weights (%zu KB, %s display-res head)\n", total / 1024, srNL == 12 ? "wide" : "narrow");
+        if (dnSROk) printf("Loaded transformer-SR denoiser weights (%zu KB, %s display-res head)\n", total / 1024,
+                           srAA ? "wide + affinity filter + est + 5x5 aa kernel (v10)" : srAfk ? "wide + affinity filter" : srNL == 12 ? "wide" : "narrow");
     }
 
     void LayoutDenoiser() {
@@ -1152,7 +1171,8 @@ public:
             for (int pp = 0; pp < 2; ++pp) for (int b = 0; b < 4; ++b) dnOffKV[pp][b] = act(128, AR2);
             for (int pp = 0; pp < 2; ++pp) dnOffTG[pp] = take(AR2);
             srU1 = act(32, AR1); srU0 = act(16, AR); srZ = act(srNL == 12 ? 32 : 16, A0); srZ2 = srNL == 12 ? act(32, A0) : 0;
-            dnOffOut = take(6 * A0); dnOffHist = take(A0); dnOffGuide = take(A0); dnOffFeat = take(2 * A0);
+            if (srAfk) { srAH = act(32, AR); srAF = take(5 * AR); srLv = take(5 * AR); }  // affinity hidden / head output (fp32 planar), 5 filter levels
+            dnOffOut = take((srAA ? 16 : srAfk ? 7 : 6) * A0); dnOffHist = take(A0); dnOffGuide = take(A0); dnOffFeat = take(2 * A0);
             dnPool = MakeBuffer((VkDeviceSize)o * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
             BeginCmd(); vkCmdFillBuffer(cmd, dnPool.b, 0, VK_WHOLE_SIZE, 0); EndCmd();
             return;
@@ -1342,11 +1362,12 @@ public:
 
         struct L { int l; uint32_t offA, offB, inW, inH, outW, outH, stride, up, act, outOff; };
         auto conv = [&](const L& l) {
-            static const char* nm[12] = { "tf sr c0 stem render", "tf sr c1 enc render", "tf sr c2 down 1/2", "tf sr c3 tokens 1/4", "tf sr c4 global 1/8",
-                                          "tf sr c5 global 1/8", "tf sr c6 token merge 1/4", "tf sr c7 dec 1/2", "tf sr c8 dec render", "tf sr c9 head display (up)", "tf sr c10 display", "tf sr c11 out display" };
+            static const char* nm[14] = { "tf sr c0 stem render", "tf sr c1 enc render", "tf sr c2 down 1/2", "tf sr c3 tokens 1/4", "tf sr c4 global 1/8",
+                                          "tf sr c5 global 1/8", "tf sr c6 token merge 1/4", "tf sr c7 dec 1/2", "tf sr c8 dec render", "tf sr c9 head display (up)", "tf sr c10 display", "tf sr c11 out display",
+                                          "tf sr c12 affinity head", "tf sr c13 affinity head" };
             if (useMma) {
                 MmaConv({ dnSHOff[l.l], dnSBOff[l.l], kSPA[l.l], kSPB[l.l], kSCout[l.l], l.offA, l.offB, l.inW, l.inH, l.outW, l.outH, l.stride, l.up, l.act, l.outOff,
-                          l.l == 0, l.l == 9, l.l == (int)srNL - 1 });
+                          l.l == 0, l.l == 9 || l.l == 12, l.l == (int)srNL - 1 || l.l == 13 });
                 TS(nm[l.l]); return;
             }
             DnPC c = {}; memcpy(c.v, p.v, 6 * sizeof(uint32_t));
@@ -1392,8 +1413,20 @@ public:
         conv({ 9, srU0, dnOffX, W, H, W, H, 1, 3, 1, srZ });
         if (srNL == 12) { conv({ 10, srZ, 0, W, H, W, H, 1, 0, 1, srZ2 }); conv({ 11, srZ2, 0, W, H, W, H, 1, 0, 0, dnOffOut }); }
         else conv({ 10, srZ, 0, W, H, W, H, 1, 0, 0, dnOffOut });
-        p.v[7] = dnOffX; p.v[27] = g_dnFix;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, psoDnFinalSR); push(p); vkCmdDispatch(cmd, (W + 7) / 8, (H + 7) / 8, 1);
+        if (srAfk) {
+            const uint32_t AR = rw * rh;
+            conv({ 12, srU0, srXR + AR, rw, rh, rw, rh, 1, 0, 1, srAH });
+            conv({ 13, srAH, 0, rw, rh, rw, rh, 1, 0, 0, srAF });
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, psoDnAfLevel);
+            for (uint32_t l = 0; l < 5; ++l) {
+                DnPC c = {}; memcpy(c.v, p.v, 6 * sizeof(uint32_t));
+                c.v[11] = srAF; c.v[16] = srLv + (l == 0 ? 0 : l - 1) * AR; c.v[10] = srLv + l * AR; c.v[25] = l;
+                push(c); vkCmdDispatch(cmd, (rw + 7) / 8, (rh + 7) / 8, 1); Barrier();
+            }
+            TS("tf sr affinity filter (5 levels)");
+        }
+        p.v[7] = dnOffX; p.v[27] = g_dnFix; p.v[11] = srAfk ? srLv : 0;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, srAA ? psoDnFinalSR10 : psoDnFinalSR); push(p); vkCmdDispatch(cmd, (W + 7) / 8, (H + 7) / 8, 1);
     }
 
     // ------------------------------------------------------------ NGX
@@ -2213,7 +2246,7 @@ public:
                 if (got != 7 || ec || rsz != 24 + (uintmax_t)(g_dumpStatic && !g_dumpAnim ? 1 : frames) * g_dispW * g_dispH * 12) { printf("reuse-ref: bad meta/ref for seq %d\n", sq); return 4; }
                 for (int tr = 0; tr < (scene.cornell ? 1 : 6) && traj.empty(); ++tr) {
                     int c2; bool o2 = g_dumpFocus;
-                    auto t2 = scene.cornell ? GenTraj(seed, sq, frames, c2) : GenTrajScene(placer, seed + 7919 * tr, sq, frames, g_dumpFast, g_dumpFocus ? 1 : -1, c2, o2);
+                    auto t2 = scene.cornell ? GenTraj(seed, sq, frames, c2) : GenTrajScene(placer, seed + 7919 * tr, sq, frames, g_dumpFast, g_dumpFocus ? 1 : -1, c2, o2, g_dumpSlow);
                     const float q[5] = { t2[0].x, t2[0].y, t2[0].z, t2[0].yaw, t2[0].pitch };
                     bool ok = true; for (int k = 0; k < 5; ++k) ok &= fabsf(q[k] - mp[k]) < 2e-4f;
                     if (ok) { traj = std::move(t2); cls = c2; orbit = o2; }
@@ -2224,7 +2257,7 @@ public:
                 preExp = mExp; if (scene.env.w && !g_envRotFixed) g_envRot = mRot;
                 printf("seq %d class %d%s exposure %.3f (reusing reference)\n", sq, cls, orbit ? " orbit" : "", preExp);
             } else {
-            traj = scene.cornell ? GenTraj(seed, sq, frames, cls) : GenTrajScene(placer, seed, sq, frames, g_dumpFast, g_dumpFocus ? 1 : -1, cls, orbit);
+            traj = scene.cornell ? GenTraj(seed, sq, frames, cls) : GenTrajScene(placer, seed, sq, frames, g_dumpFast, g_dumpFocus ? 1 : -1, cls, orbit, g_dumpSlow);
             SRng er((uint32_t)(seed * 977 + sq * 131 + 5));
             if (scene.env.w && !g_envRotFixed) g_envRot = er.R(0, 360);
             float expJ = exp2f(er.R(-0.7f, 0.7f)), me = 1;
@@ -2233,7 +2266,7 @@ public:
                 SetPose(traj[0]); me = MeasureExposure(); float bestL = g_lastLogAvg;
                 for (int tr = 1; tr < 6 && bestL < kDarkView; ++tr) {
                     int c2; bool o2 = g_dumpFocus;
-                    auto t2 = GenTrajScene(placer, seed + 7919 * tr, sq, frames, g_dumpFast, g_dumpFocus ? 1 : -1, c2, o2);
+                    auto t2 = GenTrajScene(placer, seed + 7919 * tr, sq, frames, g_dumpFast, g_dumpFocus ? 1 : -1, c2, o2, g_dumpSlow);
                     SetPose(t2[0]); float e2 = MeasureExposure();
                     if (g_lastLogAvg > bestL) { bestL = g_lastLogAvg; traj = std::move(t2); cls = c2; orbit = o2; me = e2; }
                 }
@@ -2421,13 +2454,14 @@ int main(int argc, char** argv)
         else if (a == "--out" && i + 1 < argc) outDir = argv[++i];
         else if (a == "--no-save") saveFrames = false;
         else if (a == "--jitter-sign" && i + 2 < argc) { g_jsx = (float)atof(argv[++i]); g_jsy = (float)atof(argv[++i]); }
-        else if (a == "--denoiser" && i + 1 < argc) { std::string v = argv[++i]; g_denoiser = v == "dlss" ? 1 : v == "none" ? 2 : (v == "transformer" || v == "tf") ? 3 : (v == "tfsr" || v == "tf-sr") ? 5 : v == "svgf" ? 4 : 0; }
+        else if (a == "--denoiser" && i + 1 < argc) { std::string v = argv[++i]; g_denoiser = v == "dlss" ? 1 : v == "none" ? 2 : (v == "transformer" || v == "tf") ? 3 : (v == "tfsr" || v == "tf-sr") ? 5 : v == "svgf" ? 4 : 0; if (v == "tfsr" || v == "tf-sr") g_tfsrModel = "denoiser_tfsr.bin"; if (v == "tfsr10" || v == "tf-sr10") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v10.bin"; } }
         else if (a == "--scale" && i + 1 < argc) g_scaleOverride = (float)atof(argv[++i]);
         else if (a == "--dump" && i + 1 < argc) dumpDir = argv[++i];
         else if (a == "--dump-seqs" && i + 1 < argc) dumpSeqs = atoi(argv[++i]);
         else if (a == "--dump-seed" && i + 1 < argc) dumpSeed = atoi(argv[++i]);
         else if (a == "--dump-frames" && i + 1 < argc) dumpFrames = atoi(argv[++i]);
         else if (a == "--ref-clamp" && i + 1 < argc) g_refClamp = (float)atof(argv[++i]);
+        else if (a == "--tfsr-model" && i + 1 < argc) g_tfsrModel = argv[++i];  // transformer-SR weight file (absolute, or relative to the exe dir)
         else if (a == "--tfsr-clamp" && i + 1 < argc) g_tfsrClamp = (float)atof(argv[++i]);
         else if (a == "--dump-spp" && i + 1 < argc) dumpSpp = atoi(argv[++i]);
         else if (a == "--ref-noise" && i + 1 < argc) g_refNoise = (float)atof(argv[++i]);
@@ -2439,6 +2473,7 @@ int main(int argc, char** argv)
         else if (a == "--ref-rng" && i + 1 < argc) g_refRng = (uint32_t)atoi(argv[++i]);
         else if (a == "--dump-pool") g_dumpPool = true;
         else if (a == "--dump-fast") g_dumpFast = true;
+        else if (a == "--dump-slow") g_dumpSlow = true;
         else if (a == "--dump-focus") g_dumpFocus = true;
         else if (a == "--dump-static") g_dumpStatic = true;
         else if (a == "--dump-anim") g_dumpAnim = true;
@@ -2472,8 +2507,8 @@ int main(int argc, char** argv)
         App app; std::string dir = ExeDir();
         app.InitVulkan(g_hwnd, debug, !noDlss); app.InitScene(); app.InitPipelines(dir);
         app.mode = startMode;
-        app.LoadDnWeights(dir + "denoiser.bin"); app.LoadDnTfWeights(dir + "denoiser_tf.bin"); app.LoadDnTfSRWeights(dir + "denoiser_tfsr.bin");
-        if (g_denoiser == 5 && !app.dnSROk) { g_denoiser = app.dnTfOk ? 3 : 0; printf("denoiser_tfsr.bin not found - using the %s denoiser instead.\n", g_denoiser == 3 ? "transformer" : "conv U-Net"); }
+        app.LoadDnWeights(dir + "denoiser.bin"); app.LoadDnTfWeights(dir + "denoiser_tf.bin"); app.LoadDnTfSRWeights(dir + g_tfsrModel);
+        if (g_denoiser == 5 && !app.dnSROk) { g_denoiser = app.dnTfOk ? 3 : 0; printf("%s not found - using the %s denoiser instead.\n", g_tfsrModel.c_str(), g_denoiser == 3 ? "transformer" : "conv U-Net"); }
         if (!noDlss && app.rayQueryHw) {
             try { app.InitNGX(dir); }
             catch (std::exception& e) { printf("DLSS unavailable: %s\n", e.what()); }

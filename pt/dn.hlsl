@@ -242,6 +242,159 @@ void DnFinalSR(uint3 tid : SV_DispatchThreadID)
     oOut[tid.xy] = float4(max(exp(y) - 1.0, 0), 1);
 }
 
+// v10 head: the candidate set of DnFinalSR is widened to 18 (history, current + residual, 9 raw render samples resampled with a learned
+// 5x5 kernel, the 5 affinity-filter levels, the estimated radiance and estimated irradiance * albedo) and the 9 raw samples are
+// resampled with a learned 5x5 kernel whose prior is a Gaussian elongated along the local image structure (aa_orient). Kernel logits are
+// out channels 36..60; the kernel weights re-use the matched-filter softmax over the 18 candidates. Requires the afk levels.
+// out planes: 0 = (r.xyz, l_hist), 3..5 = l_cur + l_s0..8 (ch 12..21), 5.z..6.z = l_af0..4 (ch 22..26), 7 = (est rgb, irr.x),
+// 8 = (irr.y, irr.z, l_est0, l_est1), 9..15 = the 25 kernel logits (ch 36..60)
+#define SR10_A0 36  // first kernel logit channel (= est_base(afk) + 8)
+static const float SR10_SA = 0.4, SR10_SB = 1.2, SR10_KNEE = 0.01, SR10_ALB_MIN = 0.02;
+
+float3 Sr10Alb(int2 q) { return max(gDif.Load(int3(q, 0)).rgb + gSpec.Load(int3(q, 0)).rgb, SR10_ALB_MIN); }
+
+// (cos th, sin th, edge weight in [0,1]) at render pixel s: 3x3-smoothed structure tensor of log albedo / normal / 4 log depth,
+// central differences with |grad| clamped to 1 (train/denoiser.py aa_orient)
+float3 Sr10Orient(int2 s)
+{
+    const int2 smax = int2(pc.renderW - 1, pc.renderH - 1);
+    float3 alb[25], nrm[25], dep[25];
+    [unroll] for (int ty = 0; ty < 5; ++ty) [unroll] for (int tx = 0; tx < 5; ++tx)
+    {
+        const int2 q = clamp(s + int2(tx - 2, ty - 2), int2(0, 0), smax); const int k = ty * 5 + tx;
+        alb[k] = log(Sr10Alb(q) + 0.02); nrm[k] = gNrm.Load(int3(q, 0)).xyz;
+        dep[k] = 4.0 * log(clamp(gDepth.Load(int3(q, 0)).x, 1e-3, 1e4));
+    }
+    float a = 0, b = 0, c = 0;
+    [unroll] for (int iy = 0; iy < 3; ++iy) [unroll] for (int ix = 0; ix < 3; ++ix)
+    {
+        const int k = (iy + 1) * 5 + ix + 1;
+        const float3 gx3 = clamp((alb[k + 1] - alb[k - 1]) * 0.5, -1, 1), gy3 = clamp((alb[k + 5] - alb[k - 5]) * 0.5, -1, 1);
+        const float3 gxn = clamp((nrm[k + 1] - nrm[k - 1]) * 0.5, -1, 1), gyn = clamp((nrm[k + 5] - nrm[k - 5]) * 0.5, -1, 1);
+        const float gxd = clamp((dep[k + 1].x - dep[k - 1].x) * 0.5, -1, 1), gyd = clamp((dep[k + 5].x - dep[k - 5].x) * 0.5, -1, 1);
+        a += dot(gx3, gx3) + dot(gxn, gxn) + gxd * gxd;
+        b += dot(gx3, gy3) + dot(gxn, gyn) + gxd * gyd;
+        c += dot(gy3, gy3) + dot(gyn, gyn) + gyd * gyd;
+    }
+    a /= 9.0; b /= 9.0; c /= 9.0;  // 3x3 average of the per-pixel tensor
+    const float tr = a + c, disc = sqrt(((a - c) * 0.5) * ((a - c) * 0.5) + b * b + 1e-12);
+    const float th = 0.5 * atan2(2 * b, a - c), l1 = tr * 0.5 + disc;
+    const float ew = (2 * disc / (tr + 1e-6)) * (l1 / (l1 + SR10_KNEE));
+    return float3(cos(th), sin(th), ew);
+}
+
+[numthreads(8, 8, 1)]
+void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= pc.dispW || tid.y >= pc.dispH) return;
+    const uint W = pc.dispW, H = pc.dispH, P = H * W, i = tid.y * W + tid.x;
+    const uint rw = pc.renderW, rh = pc.renderH, AR = rw * rh;
+    const int2 smax = int2(rw - 1, rh - 1);
+    const float4 x0 = gPool[pc.offX + i], x1 = gPool[pc.offX + P + i], x2 = gPool[pc.offX + 2 * P + i];
+    const float4 x3 = gPool[pc.offX + 3 * P + i], x4 = gPool[pc.offX + 4 * P + i];
+    const float4 n0 = gPool[pc.offOut + i], n3 = gPool[pc.offOut + 3 * P + i], n4 = gPool[pc.offOut + 4 * P + i];
+    const float4 n5 = gPool[pc.offOut + 5 * P + i], n6 = gPool[pc.offOut + 6 * P + i];
+    const float4 n7 = gPool[pc.offOut + 7 * P + i], n8 = gPool[pc.offOut + 8 * P + i];
+    float4 kp[7];
+    [unroll] for (int b = 0; b < 7; ++b) kp[b] = gPool[pc.offOut + (9 + b) * P + i];  // 25 kernel logits, ch 36..60
+    float3 hist = float3(x0.w, x1.x, x1.y), cur = x0.xyz, albD = float3(x2.w, x3.x, x3.y) + float3(x3.z, x3.w, x4.x);
+    const float2 u = (float2(tid.xy) + 0.5) * float2(pc.renderW, pc.renderH) / float2(pc.dispW, pc.dispH) - float2(pc.jx, pc.jy);
+    const int2 s = clamp(int2(floor(u)), int2(0, 0), smax);
+
+    // ---- the learned 5x5 resampling kernel: anisotropic Gaussian prior (edge-directed) + out ch 36..60
+    const float3 ori = Sr10Orient(s);
+    const float sb = SR10_SA + (SR10_SB - SR10_SA) * ori.z;
+    float lg[25], mx = -1e30;
+    int2 tc[25];
+    [unroll] for (int dy = -2; dy <= 2; ++dy) [unroll] for (int dx = -2; dx <= 2; ++dx)
+    {
+        const int k = (dy + 2) * 5 + dx + 2;
+        const int2 q = clamp(s + int2(dx, dy), int2(0, 0), smax); tc[k] = q;
+        const float ox = (float)q.x + 0.5 - u.x, oy = (float)q.y + 0.5 - u.y;
+        const float aa = ox * ori.x + oy * ori.y, bb = -ox * ori.y + oy * ori.x;
+        lg[k] = -aa * aa / (2 * SR10_SA * SR10_SA) - bb * bb / (2 * sb * sb) + (k < 4 ? (k == 0 ? kp[0].x : k == 1 ? kp[0].y : k == 2 ? kp[0].z : kp[0].w)
+                                                                                           : k < 8 ? kp[1][k - 4] : k < 12 ? kp[2][k - 8] : k < 16 ? kp[3][k - 12]
+                                                                                           : k < 20 ? kp[4][k - 16] : k < 24 ? kp[5][k - 20] : kp[6].x);
+        mx = max(mx, lg[k]);
+    }
+    float K[25]; float ks = 0;
+    [unroll] for (int k = 0; k < 25; ++k) { K[k] = exp(lg[k] - mx); ks += K[k]; }
+    [unroll] for (int k = 0; k < 25; ++k) K[k] /= ks;
+
+    // ---- resample the 5 affinity levels (render res, demodulated) with K, remodulating each sample's own albedo; keep the
+    //      K-resampled albedo for the est irradiance candidate
+    float3 lev[5], albK = 0;
+    [unroll] for (int l = 0; l < 5; ++l) lev[l] = 0;
+    [unroll] for (int k = 0; k < 25; ++k)
+    {
+        const float3 al = Sr10Alb(tc[k]); const uint o = tc[k].y * rw + tc[k].x;
+        albK += K[k] * al;
+        [unroll] for (int l = 0; l < 5; ++l) lev[l] += K[k] * al * gPool[pc.wOff + l * AR + o].xyz;
+    }
+
+    // ---- 18 candidates: history, current + residual, 9 raw render samples (off on pixels without same-surface history),
+    //      5 affinity levels, est radiance, est irradiance * albedo
+    float cl[18] = { n0.w, n3.x, n3.y, n3.z, n3.w, n4.x, n4.y, n4.z, n4.w, n5.x, n5.y,
+                     n5.z, n5.w, n6.x, n6.y, n6.z, n8.z, n8.w };
+    const bool hvd = x4.y > 0.5 && x4.z < 0.5 && x4.w < 0.5;  // inb, !dmis, !nmis: 3x3 cold pixels take no raw samples (--cold-no-samples)
+    if (!hvd) [unroll] for (int k = 2; k < 11; ++k) cl[k] -= 1e4;
+    float M = cl[0]; [unroll] for (int k = 1; k < 18; ++k) M = max(M, cl[k]);
+    float3 y = 0; float ws = 0;
+    const float3 estIrr = max(float3(n7.w, n8.x, n8.y), 0);
+    float3 src[18] = { hist, cur + n0.xyz,
+                       log(1.0 + LoadCol(tc[6])), log(1.0 + LoadCol(tc[7])), log(1.0 + LoadCol(tc[8])),
+                       log(1.0 + LoadCol(tc[11])), log(1.0 + LoadCol(tc[12])), log(1.0 + LoadCol(tc[13])),
+                       log(1.0 + LoadCol(tc[16])), log(1.0 + LoadCol(tc[17])), log(1.0 + LoadCol(tc[18])),
+                       log(1.0 + lev[0]), log(1.0 + lev[1]), log(1.0 + lev[2]), log(1.0 + lev[3]), log(1.0 + lev[4]),
+                       n7.xyz, log(1.0 + albK * max(exp(min(estIrr, 12.0)) - 1.0, 0)) };
+    [unroll] for (int k = 0; k < 18; ++k) { const float w = exp(cl[k] - M); y += w * src[k]; ws += w; }
+    y /= ws;
+
+    gPool[pc.offHist + i] = float4(y, 0);
+    gPool[pc.offGuide + i] = float4(x2.z * 10.0, x1.z, x1.w, x2.x);
+    gPool[pc.p25 + i] = tanh(gPool[pc.offOut + P + i]); gPool[pc.p25 + P + i] = tanh(gPool[pc.offOut + 2 * P + i]);
+    oOut[tid.xy] = float4(max(exp(y) - 1.0, 0), 1);
+}
+
+// v6 afk: one level of the learned-affinity a-trous filter at render res (mirrors af_filter in train/denoiser.py). 5x5 B3-spline taps
+// with dilation 2^level (edge clamp), weight exp(-bandwidth * |f_q - f_p|^2) over 8 learned features, centre tap scaled by exp(cw).
+// Level 0 reads the albedo-demodulated current frame directly. wOff = affinity head (5 fp32 planes: f0-3, f4-7, bw0-3, (bw4, cw0-2), (cw3, cw4, -, -)),
+// offA = previous level, offOut = this level, p25 = level.
+static const float AF_H[5] = { 1.0 / 16.0, 0.25, 0.375, 0.25, 1.0 / 16.0 };
+float3 AfIn(int2 q, uint lev)
+{
+    if (lev == 0)
+    {
+        const float3 alb = Sr10Alb(q);
+        return LoadCol(q) / alb;
+    }
+    return gPool[pc.offA + q.y * pc.renderW + q.x].xyz;
+}
+[numthreads(8, 8, 1)]
+void DnAfLevel(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= pc.renderW || tid.y >= pc.renderH) return;
+    const uint rw = pc.renderW, AR = rw * pc.renderH, lev = pc.p25, i = tid.y * rw + tid.x;
+    const float4 f0 = gPool[pc.wOff + i], f1 = gPool[pc.wOff + AR + i];
+    const float4 a2 = gPool[pc.wOff + 2 * AR + i], a3 = gPool[pc.wOff + 3 * AR + i], a4 = gPool[pc.wOff + 4 * AR + i];
+    const float ar[10] = { a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w, a4.x, a4.y };
+    const float bw = ar[lev] > 20.0 ? ar[lev] : log(1.0 + exp(ar[lev]));  // softplus (torch threshold 20)
+    const float cw = exp(clamp(ar[5 + lev], -6.0, 6.0));
+    const int d = 1 << lev; const int2 mxp = int2(rw - 1, pc.renderH - 1);
+    float3 num = 0; float den = 0;
+    for (int j = 0; j < 5; ++j)
+        for (int k = 0; k < 5; ++k)
+        {
+            const int2 q = clamp(int2(tid.xy) + int2(k - 2, j - 2) * d, int2(0, 0), mxp);
+            const uint qi = q.y * rw + q.x;
+            const float4 g0 = gPool[pc.wOff + qi] - f0, g1 = gPool[pc.wOff + AR + qi] - f1;
+            float w = AF_H[k] * AF_H[j] * exp(-bw * (dot(g0, g0) + dot(g1, g1)));
+            if (j == 2 && k == 2) w *= cw;
+            num += w * AfIn(q, lev); den += w;
+        }
+    gPool[pc.offOut + i] = float4(num / den, 0);
+}
+
 
 // ------------------------------------------------------------------------------------------------
 // Transformer variant (v2): 2 full-res stem convs -> 1/4-res tokens (64 ch) -> 4 pre-LN windowed-attention blocks (8x8 window, alternating 4-token

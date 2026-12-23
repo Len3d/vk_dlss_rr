@@ -6,6 +6,7 @@ from denoiser import *
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PT = os.path.dirname(_HERE)
+
 p = argparse.ArgumentParser()
 p.add_argument('--data', default=os.path.join(_PT, 'data'))
 p.add_argument('--val', default=os.path.join(_PT, 'val'))
@@ -29,6 +30,13 @@ p.add_argument('--init', default=None, help='warm-start weights (zero-extends ad
 p.add_argument('--fix', type=int, default=0, help='inference history fixes (bit0 4-tap same-surface history, bit1 speed-adaptive clip)')
 p.add_argument('--legacy', action='store_true', help='evaluate a pre-A/C/D checkpoint (v3 behaviour)')
 p.add_argument('--gw', type=float, default=0.0, help='weight of the image-gradient (edge sharpness) loss in tonemapped space')
+p.add_argument('--aa-r', type=int, default=1, help='--aa kernel radius in render samples (1 = 3x3, 2 = 5x5)')
+p.add_argument('--aa-sig', type=float, default=None, help='--aa Gaussian prior sigma in render px (default: bilinear tent)')
+p.add_argument('--aa-edge', type=str, default=None, help='--aa edge-directed prior: sigma across, max sigma along, strength knee (e.g. 0.4,1.2,0.01)')
+p.add_argument('--aa-reset', action='store_true', help='after --init, reset the --aa kernel logits to the prior')
+p.add_argument('--aaw', type=float, default=0.0, help='penalty on the --aa kernel getting narrower than its prior on cold pixels')
+p.add_argument('--cl2', type=float, default=0.0, help='squared tonemapped error on reference edges for cold frames t<4 (prefers a soft edge over a guessed staircase)')
+p.add_argument('--gw-cold', type=float, default=1.0, help='multiplier of --gw on cold frames t<4')
 p.add_argument('--ew', type=float, default=0.0, help='weight of the edge-weighted L1 loss (tonemapped error on reference edges)')
 p.add_argument('--warm', type=int, default=0, help='max no-grad warm-up frames before the BPTT window (truncated BPTT from a converged history)')
 p.add_argument('--data-spec', default=os.path.join(_PT, 'data_spec') + ',' + os.path.join(_PT, 'data_spec_fast'), help='comma-separated sphere-focused (glossy / mirror reflection) datasets')
@@ -42,6 +50,8 @@ p.add_argument('--cw', type=float, default=0.0, help='cold-start loss boost: fra
 p.add_argument('--data-long', default='', help='comma-separated long static-camera datasets (dump_static.py: one converged reference per sequence)')
 p.add_argument('--val-long', default='', help='long static-camera validation set (reports the low-frequency temporal wobble)')
 p.add_argument('--long-frac', type=float, default=0.0, help='fraction of batches drawn from the long static sequences (long no-grad warm-up, then a BPTT window)')
+p.add_argument('--short-b', type=int, default=4, help='batch of the 12-frame short windows (the 20%% long-window batches use 2 x --short-long-t)')
+p.add_argument('--short-long-t', type=int, default=24)
 p.add_argument('--long-t', type=int, default=32, help='BPTT window of the long static batches')
 p.add_argument('--lw', type=float, default=0.0, help='weight of the multi-lag (4 / 16 frames) low-frequency stability loss on static sequences')
 p.add_argument('--static-avg-ref', action='store_true', help='static sequences with per-frame references train against their temporal mean (sqrt(T) less reference noise)')
@@ -52,8 +62,20 @@ p.add_argument('--dkw', type=float, default=0.0, help='weight of the dark-speckl
 p.add_argument('--anchor-ckpt', default=None, help='static distillation anchor: frozen checkpoint whose output on the static batches must not drift (default: the --init warm start)')
 p.add_argument('--anchor-w', type=float, default=0.0, help='weight of the distillation penalty against the anchor on static batches (0 = off)')
 p.add_argument('--anchor-band', type=int, default=0, help='anchor band: box low-pass (px) applied to both outputs before the penalty, 0 = full band')
+p.add_argument('--afk', action='store_true', help='tfsr v6: learned-affinity a-trous filter of the albedo-demodulated frame as extra KPN candidates')
+p.add_argument('--rf', action='store_true', help='tfsr v7: recurrent filtered history (learned display-res a-trous filter of the temporal blend, fed back as history)')
+p.add_argument('--single', action='store_true', help='single-frame training: every item is one cold frame (no history) drawn at random from all sequences')
+p.add_argument('--sb', type=int, default=16, help='--single batch size')
+p.add_argument('--eval-reset', action='store_true', help='eval: reset the history at every frame (single-frame quality)')
+p.add_argument('--est', action='store_true', help='tfsr: direct + albedo-demodulated candidates in the KPN')
+p.add_argument('--no-samples', action='store_true', help='tfsr: no raw-sample KPN candidates')
+p.add_argument('--aa', action='store_true', help='tfsr (with --est): learned 3x3 render-sample resampling kernel for the remodulated candidates (cold-frame anti-aliasing)')
+p.add_argument('--cew', type=float, default=0.0, help='cold-frame (t < 4 after a reset) edge-gradient loss weight on dilated reference edges (staircase / aliasing)')
+p.add_argument('--cold-no-samples', action='store_true', help='tfsr: raw-sample KPN candidates only on pixels with valid history')
+p.add_argument('--deep', action='store_true', help='tfsr: extra 1/16 + 1/32 pyramid levels under the 1/8 global branch (large receptive field)')
+p.add_argument('--new-lr-mult', type=float, default=1.0, help='learning-rate multiplier for the affinity head and the display output conv')
 args = p.parse_args()
-import denoiser; denoiser.FIX = args.fix; denoiser.LEGACY = args.legacy; denoiser.IN_CLAMP = args.in_clamp
+import denoiser; denoiser.FIX = args.fix; denoiser.LEGACY = args.legacy; denoiser.IN_CLAMP = args.in_clamp; denoiser.NO_SAMPLES = 'cold' if args.cold_no_samples else args.no_samples; denoiser.set_aa(args.aa_r, args.aa_sig, tuple(float(x) for x in args.aa_edge.split(',')) if args.aa_edge else None)
 if args.out is None: args.out = {'conv': os.path.join(_PT, 'bin', 'denoiser.bin'), 'tf': os.path.join(_PT, 'bin', 'denoiser_tf.bin'), 'tfsr': os.path.join(_PT, 'bin', 'denoiser_tfsr.bin')}[args.arch]
 if args.ckpt is None: args.ckpt = {'conv': os.path.join(_HERE, 'ckpt.pt'), 'tf': os.path.join(_HERE, 'ckpt_tf.pt'), 'tfsr': os.path.join(_HERE, 'ckpt_tfsr.pt')}[args.arch]
 export_fn = {'conv': export, 'tf': export_tf, 'tfsr': export_tfsr}[args.arch]
@@ -114,6 +136,11 @@ def metal_mask(cat, dw, dh):
 
 
 def make_batch():
+    if args.single:
+        sc = random.choice(list(by_scale.keys()))
+        pool = by_scale[sc] + long_by_scale.get(sc, [])
+        seqs = random.sample(pool, min(args.sb, len(pool)))
+        return _load(seqs, random.randint(0, min(s.frames for s in seqs) - 1), 1, 0) + (True,)
     if long_by_scale and random.random() < args.long_frac:
         # long static view: converge the history for 16..(frames - T) frames without gradients, then train on a T-frame window
         sc = random.choice(list(long_by_scale.keys()))
@@ -127,7 +154,7 @@ def make_batch():
         src = fast_by_scale if fast_by_scale and random.random() < args.fast_frac else by_scale
     sc = random.choice(list(src.keys()))
     pool = src[sc]
-    T, B = (32, 2) if random.random() < 0.2 else (12, 4)
+    T, B = (args.short_long_t, 2) if random.random() < 0.2 else (12, args.short_b)
     seqs = random.sample(pool, min(B, len(pool)))
     nfr = min(s.frames for s in seqs)
     if random.random() < (args.cold_p if args.cold_p is not None else 0.3 if args.warm else 0.4):
@@ -157,12 +184,18 @@ def worker():
 for _ in range(2):
     threading.Thread(target=worker, daemon=True).start()
 
-net = (TNetSR(wide=not args.narrow) if args.arch == 'tfsr' else {'conv': Net, 'tf': TNet}[args.arch]()).to(dev)
+net = (TNetSR(wide=not args.narrow, afk=args.afk, rf=args.rf, deep=args.deep, est=args.est, aa=args.aa) if args.arch == 'tfsr' else {'conv': Net, 'tf': TNet}[args.arch]()).to(dev)
 print('params', sum(p.numel() for p in net.parameters()))
-opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+_fast = [p_ for n_, p_ in net.named_parameters() if n_.startswith('af.') or n_ in ('rfg', 'rfb') or n_.startswith(f'convs.{len(getattr(net, "convs", [])) - 1}.')] if args.new_lr_mult != 1.0 else []
+_slow = [p_ for p_ in net.parameters() if all(p_ is not q_ for q_ in _fast)]
+opt = torch.optim.Adam([{'params': _slow, 'mult': 1.0}] + ([{'params': _fast, 'mult': args.new_lr_mult}] if _fast else []), lr=args.lr)
 start = 0
 if args.resume and os.path.exists(args.ckpt):
     ck = torch.load(args.ckpt); net.load_state_dict(ck['net']); opt.load_state_dict(ck['opt']); start = ck['step']
+elif args.init and args.arch == 'tfsr' and args.rf and 'rfg' not in torch.load(args.init)['net']:
+    net.rf_from(torch.load(args.init)['net']); print('recurrent-filter transformer-SR warm-started from', args.init)
+elif args.init and args.arch == 'tfsr' and args.afk and 'af.0.weight' not in torch.load(args.init)['net']:
+    net.afk_from(torch.load(args.init)['net']); print('affinity-filter transformer-SR warm-started from', args.init)
 elif args.init and args.arch == 'tfsr' and 'convs.10.weight' not in torch.load(args.init)['net']:
     net.from_v3(torch.load(args.init)['net']); print('transformer-SR warm-started from v3 checkpoint', args.init)
 elif args.init and args.arch == 'tfsr' and net.wide and 'convs.11.weight' not in torch.load(args.init)['net']:
@@ -175,6 +208,10 @@ elif args.init:
         if own[k].shape != v.shape:  # new input channels appended at the end: zero weights keep the warm-started function unchanged
             nv = torch.zeros_like(own[k]); nv[tuple(slice(0, n) for n in v.shape)] = v; sd[k] = nv; print('extended', k, tuple(v.shape), '->', tuple(nv.shape))
     net.load_state_dict(sd)
+    if args.aa_reset:
+        with torch.no_grad():
+            c = net.convs[-1]; a0 = est_base(net.afk) + 8; c.weight[a0:].zero_(); c.bias[a0:] = 0
+        print('aa kernel logits reset to the prior', a0, c.weight.shape[0])
 
 anchor = None
 if args.anchor_w > 0:
@@ -266,18 +303,20 @@ def evaluate():
     res = {}
     for tag, s in [('val', s) for s in val] + [('fast', s) for s in val_fast] + [('spec', s) for s in val_spec] + [('long', s) for s in val_long]:
         key = (tag, round(s.scale, 2))
-        st = init_state(1, s.dw, s.dh, dev, args.arch != 'conv'); ps_n = []; ps_m = []; outs = []; refs = []; tc = []; lf = []; lf32 = []; spk = []; gh = []; ge = []; er = []; ep = None; mse_m = [0.0, 0.0]; tiles = []
+        st = init_state(1, s.dw, s.dh, dev, args.arch != 'conv'); ps_n = []; ps_m = []; outs = []; refs = []; tc = []; lf = []; lf32 = []; spk = []; gh = []; ge = []; er = []; ps_c = []; lf_c = []; ep = None; mse_m = [0.0, 0.0]; tiles = []
         dn = np.fromfile(s.path[:-4] + '_dn.bin', dtype=np.float16).reshape(s.frames, s.dh, s.dw, 4) if args.eval_dn else None
         for f in range(s.frames):
             jit, cat = s.frame(f)
             cat = torch.from_numpy(cat)[None].to(dev); jit = torch.from_numpy(jit)[None].to(dev)
-            y, st, X = step_any(net, cat, jit, st, f == 0, s.dw, s.dh)
+            y, st, X = step_any(net, cat, jit, st, f == 0 or args.eval_reset, s.dw, s.dh)
             if dn is not None:
                 y = torch.log1p(torch.from_numpy(dn[f, ..., :3].astype(np.float32).transpose(2, 0, 1))[None].to(dev).clamp(min=0))
             ref = torch.from_numpy(s.ref(f).transpose(2, 0, 1))[None].to(dev)
             noisy = torch.expm1(X[:, 0:3])
             yl = torch.expm1(y) if args.rcas is None else rcas(torch.expm1(y), args.rcas)  # display output (sharpening never feeds the recurrence)
             mse = lambda a: ((tm(a) - tm(ref)) ** 2).mean().item()
+            if f < 4:
+                ps_c.append(-10 * math.log10(mse(yl) + 1e-12)); lf_c.append(coh_err(tm(yl) - tm(ref), 8).abs().mean().item())
             if f >= 8:
                 ps_n.append(-10 * math.log10(mse(noisy) + 1e-12)); ps_m.append(-10 * math.log10(mse(yl) + 1e-12))
             outs.append(tm(yl)); refs.append(tm(ref))
@@ -294,17 +333,17 @@ def evaluate():
             nm = os.path.basename(os.path.dirname(s.path)) + '_x%.2f' % s.scale
             dd = os.path.join(args.save_frames, nm); os.makedirs(dd, exist_ok=True)
             save8 = lambda t, p: _Im.fromarray((t.clamp(0, 1)[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)).save(p)
-            for fi in sorted({s.frames // 3, 2 * s.frames // 3, s.frames - 1}):
+            for fi in sorted({0, s.frames // 3, 2 * s.frames // 3, s.frames - 1}):
                 save8(outs[fi], os.path.join(dd, 'out_f%03d.png' % fi))
                 save8(refs[fi], os.path.join(dd, 'ref_f%03d.png' % fi))
         flick = torch.stack([(outs[i] - outs[i - 1]).abs().mean() for i in range(16, s.frames)]).mean().item() if s.frames > 16 else 0.0
         rflick = torch.stack([(refs[i] - refs[i - 1]).abs().mean() for i in range(16, s.frames)]).mean().item() if s.frames > 16 else 0.0
         wob = torch.stack(tiles).std(0).mean().item() if len(tiles) > 8 and s.static else 0.0  # long static views: temporal std of 24x24-px tile means (slow LF wobble)
-        r = res.setdefault(key, []); r.append((np.mean(ps_n), np.mean(ps_m), flick, rflick, s.static, np.mean(tc), np.mean(lf), np.mean(gh), np.mean(ge), np.mean(er), mse_m[0], mse_m[1], wob, np.mean(lf32), np.mean(spk)))
+        r = res.setdefault(key, []); r.append((np.mean(ps_n), np.mean(ps_m), flick, rflick, s.static, np.mean(tc), np.mean(lf), np.mean(gh), np.mean(ge), np.mean(er), mse_m[0], mse_m[1], wob, np.mean(lf32), np.mean(spk), np.mean(ps_c), np.mean(lf_c)))
     for k, v in sorted(res.items()):
         a = np.array(v, dtype=np.float64)
         st = a[a[:, 4] > 0]
-        print(f'  {k[0]:4s} scale {k[1]}: PSNR noisy {a[:,0].mean():.2f} -> net {a[:,1].mean():.2f} dB | TCoh(8x8 LF temporal err) {a[:,5].mean()*1e3:.3f}e-3 | LF err {a[:,6].mean()*1e3:.3f}e-3 | LF32 err {a[:,13].mean()*1e3:.3f}e-3 | dark specks {a[:,14].mean()*1e3:.2f}e-3 | ghost err {a[:,7].mean()*1e3:.2f}e-3 | grad err {a[:,8].mean()*1e3:.2f}e-3 | edge contrast {a[:,9].mean()*100:.1f}%' +
+        print(f'  {k[0]:4s} scale {k[1]}: PSNR noisy {a[:,0].mean():.2f} -> net {a[:,1].mean():.2f} dB | cold(f0-3) {a[:,15].mean():.2f} dB LF {a[:,16].mean()*1e3:.2f}e-3 | TCoh(8x8 LF temporal err) {a[:,5].mean()*1e3:.3f}e-3 | LF err {a[:,6].mean()*1e3:.3f}e-3 | LF32 err {a[:,13].mean()*1e3:.3f}e-3 | dark specks {a[:,14].mean()*1e3:.2f}e-3 | ghost err {a[:,7].mean()*1e3:.2f}e-3 | grad err {a[:,8].mean()*1e3:.2f}e-3 | edge contrast {a[:,9].mean()*100:.1f}%' +
               (f' | metal PSNR {-10 * math.log10(a[:,10].sum() / a[:,11].sum() + 1e-12):.2f}' if a[:, 11].sum() > 0 else '') +
               (f' | static flicker net {st[:,2].mean():.5f} (ref {st[:,3].mean():.5f})' if len(st) else '') +
               (f' | LF wobble {a[:,12].mean()*1e3:.3f}e-3' if k[0] == 'long' else ''))
@@ -325,7 +364,7 @@ if args.eval_only:
 net.train()
 t0 = time.time(); ema = None; skipped = 0
 for it in range(start, args.steps):
-    for g in opt.param_groups: g['lr'] = sched(it)
+    for g in opt.param_groups: g['lr'] = sched(it) * g.get('mult', 1.0)
     cats, jits, refs, statics, dw, dh, W, cold = q.get()
     B = cats[0].shape[0]
     st = init_state(B, dw, dh, dev, args.arch != 'conv')
@@ -368,12 +407,26 @@ for it in range(start, args.steps):
             l = l + 0.5 * ((y - prev).abs() * sm).mean()
         e = tm(torch.expm1(y.clamp(max=12))) - tm(ref)
         if args.gw > 0:
-            l = l + args.gw * grad_loss(tm(torch.expm1(y.clamp(max=12))), tm(ref))
+            l = l + args.gw * (args.gw_cold if cold and t < 4 else 1.0) * grad_loss(tm(torch.expm1(y.clamp(max=12))), tm(ref))
         if args.ew > 0:  # extra L1 on (dilated) reference edges: boundaries are a tiny fraction of pixels in the mean loss
             rt = tm(ref).mean(1, keepdim=True)
             gm = F.pad((rt[..., :, 1:] - rt[..., :, :-1]).abs(), (0, 1)) + F.pad((rt[..., 1:, :] - rt[..., :-1, :]).abs(), (0, 0, 0, 1))
             em = F.max_pool2d((gm > 0.05).float(), 3, 1, 1)
             l = l + args.ew * (e.abs().mean(1, keepdim=True) * em).sum() / em.sum().clamp(min=1)
+        if args.cew > 0 and cold and t < 4:
+            yt = tm(torch.expm1(y.clamp(max=12))); rt_ = tm(ref)
+            r1 = rt_.mean(1, keepdim=True)
+            gx = (r1[..., :, 1:] - r1[..., :, :-1]).abs(); gy = (r1[..., 1:, :] - r1[..., :-1, :]).abs()
+            em2 = F.max_pool2d((F.pad(gx, (0, 1)) + F.pad(gy, (0, 0, 0, 1)) > 0.02).float(), 3, 1, 1)
+            dx = ((yt[..., :, 1:] - yt[..., :, :-1]) - (rt_[..., :, 1:] - rt_[..., :, :-1])).abs().mean(1, keepdim=True) * em2[..., :, 1:]
+            dy = ((yt[..., 1:, :] - yt[..., :-1, :]) - (rt_[..., 1:, :] - rt_[..., :-1, :])).abs().mean(1, keepdim=True) * em2[..., 1:, :]
+            l = l + args.cew * (dx.sum() + dy.sum()) / em2.sum().clamp(min=1)
+        if args.cl2 > 0 and cold and t < 4:
+            r1 = tm(ref).mean(1, keepdim=True)
+            em3 = F.max_pool2d((F.pad((r1[..., :, 1:] - r1[..., :, :-1]).abs(), (0, 1)) + F.pad((r1[..., 1:, :] - r1[..., :-1, :]).abs(), (0, 0, 0, 1)) > 0.02).float(), 3, 1, 1)
+            l = l + args.cl2 * ((e * e).mean(1, keepdim=True) * em3).sum() / em3.sum().clamp(min=1)
+        if args.aaw > 0 and denoiser.AA_PEN is not None:
+            l = l + args.aaw * denoiser.AA_PEN
         l = l + coherence_loss(e, eprev); eprev = e
         if args.lfw > 0: l = l + args.lfw * wide_lf_loss(e)
         if args.dkw > 0: l = l + args.dkw * speckle_loss(tm(torch.expm1(y.clamp(max=12))), tm(ref))
@@ -402,7 +455,7 @@ for it in range(start, args.steps):
         opt.step()
         ema = loss.item() if ema is None else 0.98 * ema + 0.02 * loss.item()
     if (it + 1) % 50 == 0:
-        print(f'step {it+1}/{args.steps} loss {ema if ema is not None else float("nan"):.4f} lr {sched(it):.2e} {time.time()-t0:.0f}s', flush=True)
+        print(f'step {it+1}/{args.steps} loss {ema if ema is not None else float("nan"):.4f} lr {sched(it):.2e} {time.time()-t0:.0f}s peak {torch.cuda.max_memory_allocated()/2**30:.1f}GiB retries {torch.cuda.memory_stats().get("num_alloc_retries", 0)}', flush=True)
     if (it + 1) % args.eval_every == 0 or it + 1 == args.steps:
         torch.save({'net': net.state_dict(), 'opt': opt.state_dict(), 'step': it + 1}, args.ckpt)
         export_fn(net, args.out)

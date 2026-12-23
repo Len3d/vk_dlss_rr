@@ -3,8 +3,9 @@
 Vulkan path tracer with a hardware `VK_KHR_ray_query` path and a pure-compute
 SAH BVH fallback for devices without ray-tracing extensions. Self-trained
 neural denoisers include a convolutional U-Net, Transformer, and
-Transformer-SR (native learned upscaling, shipped as a 1.5 MB dynamic-scene
-fine-tune that is anchored to the static operating point); NVIDIA DLSS-RR and
+Transformer-SR (native learned upscaling, shipped as the 1.6 MB "v10" weight
+that is the runtime default: a 5-level affinity-guided a-trous filter feeding a
+learned 5x5 resampling kernel); NVIDIA DLSS-RR and
 SVGF+FSR1 are available as reference paths on supported hardware.
 
 This repository contains only the sources, shaders, model weights, and the parts
@@ -39,22 +40,54 @@ vk_dlss_rr/
 | --- | --- |
 | `pt/bin/denoiser.bin` (322 KB) | convolutional U-Net denoiser, loaded at runtime |
 | `pt/bin/denoiser_tf.bin` (824 KB) | Transformer denoiser, loaded at runtime |
-| `pt/bin/denoiser_tfsr.bin` (1485 KB) | Transformer-SR default: dynamic-scene fine-tune "v5anch3", display-resolution wide head |
+| `pt/bin/denoiser_tfsr_v10.bin` (1574 KB) | Transformer-SR **default**: "v10", 402k parameters, learned affinity a-trous + learned 5x5 resampling kernel |
+| `pt/bin/denoiser_tfsr.bin` (1485 KB) | previous generation "v5anch3", dynamic-scene fine-tune with a wide display-resolution head, kept for A/B (`--denoiser tfsr`) |
 | `pt/bin/denoiser_tfsr_st.bin` (1485 KB) | older default: the 3000-step static fine-tune "v3st", kept for A/B |
 | `pt/bin/denoiser_tfsr_base.bin` (1485 KB) | Transformer-SR base model, wide head before any static-camera fine-tune |
-| `pt/train/ckpt_tfsr5_anch3.pt` (4.5 MB) | checkpoint of the shipped Transformer-SR default: re-export the weight, re-evaluate it or resume from it |
-| `pt/train/ckpt_tfsr4_st3.pt` (4.5 MB) | checkpoint of the previous default "v4st3": the warm start and the distillation anchor of the shipped one |
+| `pt/train/ckpt_tfsr5_anch3.pt` (4.5 MB) | checkpoint of the previous Transformer-SR default "v5anch3": re-export the weight, re-evaluate it or resume from it |
+| `pt/train/ckpt_tfsr4_st3.pt` (4.5 MB) | checkpoint of "v4st3": the warm start and the distillation anchor of "v5anch3" |
 | `pt/train/ckpt.pt`, `ckpt_tf*.pt`, `ckpt_tfsr*.pt` | other PyTorch checkpoints for regression and further training |
 
-`denoiser_tfsr.bin` is the default and the file the renderer loads. It is a
-380k-parameter Transformer-SR with a wide display-resolution head, exported as
-fp32 (1520608 bytes = 380152 x 4). The shipped weights are the fourth stage of
-the same lineage as `denoiser_tfsr_base.bin`: a 4000-step retrain on the full
-HQ / flat / static / slow mix, a 3000-step static-camera fine-tune on top of it
-(with `--static-avg-ref`, the sequence mean as target), a 1000-step polish with
-a softer long-sequence weight (`chain_v4st3.py`,
+`denoiser_tfsr_v10.bin` is the default and the file the renderer loads (402121
+parameters, fp32, 1611952 bytes = 402988 x 4). It keeps what made the previous
+default work - the same G-buffer input contract, the same recurrent history, the
+same anchor to the static operating point during the dynamic fine-tune - and
+replaces the two structurally limited parts of it:
+
+- the fixed 5-tap a-trous pre-filter became a learned 5-level affinity a-trous:
+  every level predicts its own edge-stopping weights from the colour and normal
+  guides instead of using a constant 3x3 kernel, so edges and texture are
+  separated by content rather than by a hand-tuned threshold;
+- the display-resolution head's resampling kernel grew from 3x3 to a learned 5x5
+  per-tap kernel, each tap demodulated and remodulated against its own albedo, so
+  glossy highlights and fine grain survive the render- to display-resolution step
+  instead of being averaged away;
+- the head also estimates two extra candidates (the "est" branch) that compete
+  with the reprojected history in the same softmax.
+
+Training is `pt/train/chain_v10.py`: 2500 steps on the v10 mix (dynamic
+sequences - 64 moving-camera, 28 static-camera, 12 slow-orbit - plus the HQ, flat
+and long-static sets), peak 8.9 GiB. On the held-out dynamic validation set at
+1.72x scale it reaches 32.66 dB PSNR with 53.4 % edge contrast against the
+reference frames.
+
+One honest limitation: on very glossy metal at 1 spp a single sample that hits a
+light source can survive the softmax and show as a small bright dot for a frame
+or two. The runtime does not clamp it away, because clamping the denoiser input
+also removes real single-sample specular hits; pass `--tfsr-clamp 4..6` or raise
+`--spp` when that matters. Moving the clamp into the training input and the loss
+is the fix for the next revision, not a shader-side patch.
+
+The previous default "v5anch3" stays in the tree as `denoiser_tfsr.bin`
+(`--denoiser tfsr`). It is a 380k-parameter Transformer-SR with a wide
+display-resolution head, exported as fp32 (1520608 bytes = 380152 x 4), and is
+the fourth stage of the same lineage as `denoiser_tfsr_base.bin`: a 4000-step
+retrain on the full HQ / flat / static / slow mix, a 3000-step static-camera
+fine-tune on top of it (with `--static-avg-ref`, the sequence mean as target), a
+1000-step polish with a softer long-sequence weight (`chain_v4st3.py`,
 `--long-frac 0.35 --lw 3`), and finally a 500-step dynamic-scene fine-tune on a
-dump of animated sequences (`chain_v5anch3.py`).
+dump of animated sequences (`chain_v5anch3.py`). The paragraphs below describe
+that generation, which is what the v10 weight was trained from.
 
 The dynamic stage is the one that changes behaviour, and it needs the static
 anchor to be useful. Ghosting on moving content is trained away with animated
@@ -70,12 +103,12 @@ every batch. The penalty is exactly zero at step 0 and touches no moving-content
 pixel, so the static level and its temporal behaviour are pinned while the
 dynamic directions stay free. With an 8 px low-pass on the anchor (band 8) the
 high band is left unconstrained and the real shot gets grainier again, which is
-why the shipped setting is the full band.
+why v5anch3 shipped with the full band.
 
 Against the previous default "v4st3", on the dynamic sets it was fine-tuned for
 and on the static regression sets it must not damage:
 
-| Validation set (scale) | v4st3 PSNR | default PSNR | v4st3 ghost err | default ghost err |
+| Validation set (scale) | v4st3 PSNR | v5anch3 PSNR | v4st3 ghost err | v5anch3 ghost err |
 | --- | --- | --- | --- | --- |
 | dynamic, moving content (1.0x) | 32.50 dB | 32.53 dB | 24.01e-3 | 24.12e-3 |
 | dynamic, static camera (1.0x) | 32.75 dB | **33.47 dB** | 23.81e-3 | **21.48e-3** |
@@ -97,20 +130,19 @@ Out of distribution the gap widens. On two 768x432 dumps (bl_kitchen and
 bl_bedroom, 24 frames each, animated objects in front of a moving camera, four
 times the pixel count of anything in the training set) the same comparison reads
 27.47 -> 29.20 dB and 30.53 -> 31.54 dB, ghost error -11 % and -7 %, wide-band
-low-frequency error -25 % and -21 %:
+low-frequency error -25 % and -21 %. The three rows below are the same dump
+sampled far apart in time (frames 8, 56 and 110), so the animated object and the
+camera have both moved by a visible amount between rows: the left column is the
+single-sample input the denoiser actually receives, the right column is the
+shipped v10 output on the same frame.
 
-![bl_bedroom at 768x432: reference, v4st3, v5anch3 at three frames](compare_dynamic_scenes.png)
-
-The kitchen dump at 1:1 (no resampling), cut on the moving object, the tile
-joints and the wood grain:
-
-![bl_kitchen at 1:1: reference, v4st3, v5anch3](compare_dynamic_crop.png)
+![bl_bedroom at 768x432, frames 8 / 56 / 110: raw 1 spp input (left) and Transformer-SR v10 (right)](compare_dynamic_scenes.png)
 
 One number does move the wrong way and is left as it is rather than re-tuned: the
 hq static flicker metric goes from 0.00055 to 0.00165. On real frames it does not
 reproduce -- two independent launches of the same shot, 160 and 161 frames after
-warm-up, differ by 0.1923 grey levels with the previous default and 0.1349 with
-the shipped one (-30 %), and the wall grain is back to 1.106 / 1.363 / 1.495
+warm-up, differ by 0.1923 grey levels with v4st3 and 0.1349 with v5anch3
+(-30 %), and the wall grain is back to 1.106 / 1.363 / 1.495
 against 1.097 / 1.355 / 1.477 for the previous default (+0.6 % to +1.2 %). Treat
 that eval-set flicker column as unresolved, not as a regression that shows up in
 a picture.
@@ -152,9 +184,10 @@ pixel grid.
 | jitter | 2 floats | render | sub-pixel offset in render pixels of the primary ray sample of this frame (`Halton(2, 3) - 0.5`, `8 * ceil(scale^2)` phases here); the upscaler needs it to align its taps |
 | reset flag | 1 uint | - | 0 normally, 1 on the first frame, after a resize or scale change, after a camera teleport and after a scene change; clears the history and the recurrent features |
 
-Firefly clamping is part of the input contract: with `--denoiser tfsr` the
-renderer clamps luminance to `--tfsr-clamp` (default 16) before the colour
-buffer is written, and training/evaluation use the matching `--in-clamp 16`.
+Firefly clamping is part of the input contract: with `--denoiser tfsr` or
+`--denoiser tfsr10` (the default) the renderer clamps luminance to
+`--tfsr-clamp` (default 16) before the colour buffer is written, and
+training/evaluation use the matching `--in-clamp 16`.
 Feeding unclamped HDR to the shipped weight leaves it outside the range it was
 trained on.
 
@@ -195,8 +228,9 @@ Notes for a host that supplies this data:
 - `VK_KHR_cooperative_matrix` is not required: without it the same weights run
   through the fp32 planar kernels instead of the Tensor Core fp16/int8 ones, and
   the input format is identical for both.
-- `--denoiser tfsr` needs `denoiser_tfsr.bin` next to the executable; without it
-  the renderer prints `denoiser_tfsr.bin not found - using the ... denoiser
+- `--denoiser tfsr10` (the default) needs `denoiser_tfsr_v10.bin` next to the
+  executable, `--denoiser tfsr` needs `denoiser_tfsr.bin`; when the selected file
+  is missing the renderer prints `<file> not found - using the ... denoiser
   instead` and falls back instead of failing.
 - The eight buffers above are exactly what `--dump` / `--dump-verify` write per
   frame (8 bytes of jitter, then `color` rgba16f, `diffuse` rgba8, `specular`
@@ -212,10 +246,12 @@ evaluates a checkpoint over four static validation sets (hq, flat, cornell, slow
 and prints PSNR, temporal error and static flicker, `pt/train/eval_dyn.py` does
 the same over the four dynamic sets (animated content with a moving camera, with
 a static camera and on a slow orbit, plus the held-out animated cornell set), and
-the two chain scripts are the exact recipes: `chain_v4st3.py` produced the static
-lineage and `chain_v5anch3.py` the shipped dynamic stage (train, export, then
-evaluate both dynamic and static sets). Their logs are `train/eval_v4st3.txt`,
-`train/eval_v5anch3.txt` and `train/eval_v5anch3_hq.txt`.
+the chain scripts are the exact recipes: `chain_v10.py` produced the shipped v10
+(the 2500-step run on the dynamic mix), `chain_v4st3.py` the static lineage it
+builds on and `chain_v5anch3.py` the previous dynamic stage (each chain trains,
+exports, then evaluates both dynamic and static sets). Logs are kept next to
+them (`train/eval_v4st3.txt`, `train/eval_v5anch3.txt`,
+`train/eval_v5anch3_hq.txt`, `train/train_v10.log`).
 
 Flags that the shipped weight depends on:
 
@@ -242,19 +278,18 @@ the training machine, since they cannot be resumed without the datasets anyway.
 ## Denoised vs. raw
 
 The same view rendered twice at 1 spp and shown at display resolution: raw
-path-traced output on the left, Transformer-SR on the right (learned denoiser
-plus its display-resolution upscaling head, 1.5 MB of weights). Both panels are
+path-traced output on the left, Transformer-SR v10 on the right (learned denoiser
+plus its display-resolution upscaling head, 1.6 MB of weights). Both panels are
 the centre 800x900 crop of a 1600x900 frame taken after 160 frames of warm-up,
 with an identical camera, so the only difference is the network.
 
-![Raw 1 spp vs. Transformer-SR](compare_tfsr_vs_raw.png)
+![Raw 1 spp vs. Transformer-SR v10](compare_tfsr_vs_raw.png)
 
-Residual RMS against a 2 px gaussian falls from 41.8 to 6.2 grey levels, about
-6.7x less high-frequency speckle. Edge silhouettes, the tile joints, the wood
-grain and the stone basin rim survive while the 1 spp noise disappears, and the
-wall keeps the grain level of the previous default (1.106 / 1.363 / 1.495 against
-1.097 / 1.355 / 1.477 on three wall patches) instead of the smoother and
-blotchier look the dynamic fine-tune has without the anchor.
+Residual RMS against a 2 px gaussian falls from 44.3 to 5.5 grey levels, about 8x
+less high-frequency speckle. Edge silhouettes, the window frame, the wood grain
+and the stone basin rim survive while the 1 spp noise disappears, and the wall
+keeps a fine grain instead of the smoother, blotchier look an over-aggressive
+upscaler produces.
 
 ## Requirements
 
@@ -336,7 +371,9 @@ Common arguments:
   `studio:<glb|obj>[:seed]` also work.
 - `--assets <dir>`: asset root (defaults to `exe/../assets`; the asset pack is
   not part of this repository, so the procedural scenes are the practical choice).
-- `--denoiser custom|transformer|tfsr|dlss|svgf|none`
+- `--denoiser custom|transformer|tfsr|tfsr10|dlss|svgf|none`: `tfsr10` is the
+  default and loads `denoiser_tfsr_v10.bin`, `tfsr` loads the previous generation
+  `denoiser_tfsr.bin`; `--tfsr-model <file>` loads a specific weight file
 - `--mode 0..4`: DLAA / Quality / Balanced / Performance / UltraPerformance
 - `--frames N --shot out.bmp`: render N frames, save a screenshot, exit
   (handy for unattended verification)
@@ -363,7 +400,7 @@ learned denoisers, SVGF/FSR1, tonemapping and readback paths still run.
 
 ```bat
 cd pt\bin
-PathTracer.exe --scene cornell --w 480 --h 270 --frames 6 --shot cornell.bmp --no-dlss --denoiser tfsr
+PathTracer.exe --scene cornell --w 480 --h 270 --frames 6 --shot cornell.bmp --no-dlss --denoiser tfsr10
 ```
 
 `--fp32` is accepted for explicit control but is not required on a device
