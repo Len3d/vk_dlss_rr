@@ -161,7 +161,8 @@ static float AnimEnvScale(const AnimSet& a, float t) { return a.on && a.envScale
 
 // ---------------------------------------------------------------- generation
 // poses: camera trajectory (frame f at time f * dt) used for visibility / clearance; dur: animated time span to validate (s)
-static AnimSet GenAnim(const SceneData& s, const StaticCounts& sc, const CpuBvh& bvh, const Placer& pl, const std::vector<Pose>& poses, float dt, uint32_t seed, float dur) {
+// backFrac: tolerated fraction of backface hits around an object (scenes with single-sided walls need more than 0.2)
+static AnimSet GenAnim(const SceneData& s, const StaticCounts& sc, const CpuBvh& bvh, const Placer& pl, const std::vector<Pose>& poses, float dt, uint32_t seed, float dur, float backFrac = 0.2f) {
     AnimSet a; a.on = true; a.seed = seed; a.base.assign(s.mats.begin(), s.mats.begin() + sc.mats); const size_t nMats = sc.mats;
     SRng r(seed * 2246822519u + 77);
     char tmp[256];
@@ -237,7 +238,7 @@ static AnimSet GenAnim(const SceneData& s, const StaticCounts& sc, const CpuBvh&
             const float span = std::min(std::max(dur, 0.5f), 12.f);
             for (int k = 0; k < nCheck && ok; ++k) {
                 const float t = span * k / (nCheck - 1); path[k] = AnimCenter(o, t);
-                ok = pl.Free(path[k], o.motion == kMoBounce ? R * 1.0f : R * 1.15f, nullptr, 0.2f);
+                ok = pl.Free(path[k], o.motion == kMoBounce ? R * 1.0f : R * 1.15f, nullptr, backFrac);
                 for (size_t j = 0; j < paths.size() && ok; ++j) { XMVECTOR dd = XMLoadFloat3(&path[k]) - XMLoadFloat3(&paths[j][k]); ok = XMVectorGetX(XMVector3Length(dd)) > (R + radii[j]) * 1.1f; }
             }
             for (size_t f = 0; f < poses.size() && ok; f += 2) {

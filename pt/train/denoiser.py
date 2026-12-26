@@ -84,6 +84,35 @@ def _gather(img, idx):
     return img.gather(2, idx.reshape(B, 1, -1).expand(-1, C, -1)).reshape(B, C, h, w)
 
 
+HGAIN = 20.0  # v18 (unused in v19) gate slope on the learned feature combination
+HGOFF = 2.0   # v18 (unused in v19) gate offset: zero coefficients -> gate 0.12 (a mild median blend)
+HGR_B = 0.6   # v19 gate knee on the learned feature combination (log-luma): g = clamp((q - B) / W, 0, 1)
+HGR_W = 0.5   # v19 gate ramp width: 0 below the knee, 1 at B + W, no sigmoid saturation
+HGATE = False  # v18: learned history-median gate (one extra display-head channel)
+def set_hgate(on):
+    global HGATE
+    HGATE = bool(on)
+
+
+def med3c(x):
+    # 3x3 median of a [B,3,h,w] log-colour field: the neighbour pixel whose luma is the median (no new colour is invented)
+    B, C, H, W = x.shape
+    u = F.pad(x, (1, 1, 1, 1), mode='replicate').unfold(2, 3, 1).unfold(3, 3, 1).reshape(B, C, H, W, 9)
+    l = (u * u.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1, 1)).sum(1)
+    k = l.argsort(-1)[..., 4:5].unsqueeze(1).expand(B, C, H, W, 1)
+    return torch.gather(u, 4, k).squeeze(-1)
+
+
+def med5c(x):
+    # v20: 5x5 median of a [B,3,h,w] log-colour field (rank 12 of 25 by luma) - the neighbour pixel whose luma is the median,
+    # so no new colour is invented. Mirrors dn.hlsl HistMed5.
+    B, C, H, W = x.shape
+    u = F.pad(x, (2, 2, 2, 2), mode="replicate").unfold(2, 5, 1).unfold(3, 5, 1).reshape(B, C, H, W, 25)
+    l = (u * u.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1, 1)).sum(1)
+    k = l.argsort(-1)[..., 12:13].unsqueeze(1).expand(B, C, H, W, 1)
+    return torch.gather(u, 4, k).squeeze(-1)
+
+
 def prep(cat, jit, hist, guide, reset, dw, dh, feat=None, rmode=False, hard_last=False):
     # rmode (transformer-SR): one output per render pixel at its own jittered sample position instead of one per display pixel
     B, _, rh, rw = cat.shape
@@ -434,6 +463,7 @@ def init_state(B, dw, dh, dev, tf):
     st = {'hist': torch.zeros(B, 3, dh, dw, device=dev), 'guide': torch.zeros(B, 4, dh, dw, device=dev)}
     if tf:
         st['feat'] = torch.zeros(B, TFEAT, dh, dw, device=dev); st['toks'] = None; st['tgeo'] = None
+    if MED_CAND: st['pm'] = torch.zeros(B, 1, dh, dw, device=dev)  # v22 persistence of the history anomaly
     return st
 
 
@@ -487,7 +517,17 @@ def _conv_blob(conv):
 def export_tf(net, path):
     f = lambda t: t.detach().cpu().float().numpy().reshape(-1)
     parts = []
-    for conv in net.convs:
+    for i, conv in enumerate(net.convs):
+        if MED_CAND and getattr(net, 'mb', None) is not None and i == len(net.convs) - 1 and not MED_MB_SEP:  # v20: bake mb into the logit bias
+            b = conv.bias.detach().clone(); b[med_e0(net.afk)] += net.mb.detach()
+            w = conv.weight.detach().cpu().float(); co, ci = w.shape[:2]
+            b = b.cpu().float(); pc, pi = -co % 4, -ci % 4
+            if pc or pi:
+                import torch.nn.functional as _F
+                w = _F.pad(w, (0, 0, 0, 0, 0, pi, 0, pc)); b = _F.pad(b, (0, pc)); co, ci = co + pc, ci + pi
+            w = w.reshape(co // 4, 4, ci // 4, 4, 3, 3).permute(0, 4, 5, 2, 1, 3).contiguous()
+            parts += [w.numpy().reshape(-1), b.numpy().reshape(-1)]
+            continue
         parts += _conv_blob(conv)
     for b in net.blocks:
         rel = np.zeros((THEADS, TREL), np.float32); rel[:] = b.rel.detach().cpu().numpy()
@@ -522,10 +562,90 @@ AF_FEAT = 8
 AF_LAYERS = [(32, 24, 1), (24, 20, 1)]
 AF_H = (1 / 16, 1 / 4, 3 / 8, 1 / 4, 1 / 16)
 AF_ALB_MIN = 0.02
+# v11 (set_v11): AF_NZ -> 4 noisy-radiance outlier features (af_noisy) appended to the affinity-head input (36 ch);
+# AF_TRUST -> per-sample trust sigmoid(a18) scales every level-0 tap of that sample, its own centre tap included (learned
+# firefly rejection); AF_PYR -> levels 3 / 4 filtered on 2x / 4x box-downsampled images (dilation 4 there = 8 / 16 render px)
+# and joint-bilateral upsampled with the fine features, so the coarse levels average every sample instead of 25 sparse ones.
+AF_NZ = AF_TRUST = AF_PYR = False
+# v13 (--trim): the levels 3 / 4 pyramid inputs use a per-channel trimmed mean (maximum of the 4 samples dropped) instead of the
+# 2x2 box mean, so one 1spp firefly sample cannot fold 1/4 (level 3) and 1/16 (level 4) of its energy into the coarse buffer
+# and come back as a tens-of-pixels-wide dim disk.
+AF_TRIM = False
+# v14 (--vfix-tau): replace the value of an isolated bright sample before any tap sees it (the trust gate only down-weights, so the
+# point survives as a candidate). o = log1p(l) - max8(log1p(l)), gate = o > tau, replacement = 3x3 mean of the radiance.
+AF_VFIX = 0.0
+_VFIX_SEEN = 0
+
+
+def _max8(l):
+    # max over the 8 neighbours, edge clamp (row above / row below with a 1x3 max, plus the two side pixels)
+    p = F.pad(l, (1, 1, 1, 1), mode='replicate')
+    top = F.max_pool2d(p[:, :, 0:-2, :], (1, 3), 1, padding=(0, 1))[:, :, :, 1:-1]
+    bot = F.max_pool2d(p[:, :, 2:, :], (1, 3), 1, padding=(0, 1))[:, :, :, 1:-1]
+    lf = p[:, :, 1:-1, 0:-2]; rt = p[:, :, 1:-1, 2:]
+    return torch.maximum(torch.maximum(top, bot), torch.maximum(lf, rt))
+
+
+def vfix(cat, tau):
+    # cat [B,9+,h,w]: replace the value of isolated bright samples so neither the a-trous taps nor the raw-sample candidates can
+    # carry the firefly. The statistic is on the *raw* radiance (a firefly is bright on screen no matter what the albedo estimate is;
+    # demodulating first fires on albedo noise where alb hits the clamp instead). The replacement is the mean of the 8 neighbours,
+    # i.e. the 3x3 box without the sample itself, so the spike cannot vote for its own replacement.
+    col = cat[:, 0:3].clamp(min=0)
+    l = torch.log1p(col.mean(1, keepdim=True))
+    m = (l - _max8(l) > tau).to(cat.dtype)
+    fix = (F.avg_pool2d(F.pad(col, (1, 1, 1, 1), mode='replicate'), 3, 1) * 9 - col) / 8
+    cat = cat.clone(); cat[:, 0:3] = col + m * (fix - col)
+    return cat, float(m.mean())
+
+
+def set_v11(on=True):
+    global AF_NZ, AF_TRUST, AF_PYR, AF_LAYERS
+    AF_NZ = AF_TRUST = AF_PYR = on
+    AF_LAYERS = [(36 if on else 32, 24, 1), (24, 20, 1)]
+
+
+def af_noisy(cat):
+    # [B,4,rh,rw]: log1p demodulated luma l, l - max and l - mean of its 8 neighbours (edge clamp), log1p raw luma (mirrors dn.hlsl DnAfNz)
+    B, _, H, W = cat.shape
+    col = cat[:, 0:3].clamp(min=0)
+    l = torch.log1p((col / (cat[:, 3:6] + cat[:, 6:9]).clamp(min=AF_ALB_MIN)).mean(1, keepdim=True))
+    nb = F.unfold(F.pad(l, (1, 1, 1, 1), mode='replicate'), 3).view(B, 9, H, W)
+    nb = torch.cat([nb[:, :4], nb[:, 5:]], 1)
+    return torch.cat([l, l - nb.max(1, keepdim=True).values, l - nb.mean(1, keepdim=True), torch.log1p(col.mean(1, keepdim=True))], 1)
+AF_TP = None  # v11b diagnosis: fixed (beta, tau) of the trust outlier prior (a net with a learned prior, net.tp, overrides it)
+AF_TPL = None  # v11b: initial (beta, tau) -> TNetSR gets the learned prior net.tp = (softplus^-1 beta, tau)
+def _tp(net):
+    tp = getattr(net, 'tp', None)
+    return (F.softplus(tp[0]), tp[1]) if tp is not None else AF_TP
 SOUT_A = 28
 # --est: extra KPN candidates, 24:27 direct log1p radiance, 27:30 log1p irradiance (x display-res albedo), 30:32 their weight logits
 SOUT_E = 32
 est_base = lambda afk: SOUT_A if afk else 24  # --est channels start after the afk logits when both are on
+# v20 (--med-cand): one more KPN candidate = the 5x5 median of the history field, so the network picks by itself, per pixel,
+# between the reprojected history and its median (the median is what removes a firefly, the history is what keeps converged
+# detail sharp; the choice is supervised by the reference). Its weight logit is the first free display-head channel after the
+# aa kernel logits (61 with --afk --est --aa), still inside the 64-channel float4 padding, so the .bin layout is unchanged.
+MED_CAND = False
+MED_MB0 = -1.0  # v20: initial global offset of the median logit relative to the history logit (e^-1 = median gets 37% of it)
+# v22 persistence gate (mirrors dn.hlsl PERS_*): a firefly that has entered the history stays at the same place for many frames,
+# grain and real structure do not, so the rise-limited running min of |hist - med5(hist)| separates them.
+PERS_DZ = 0.022    # deadzone in log radiance
+PERS_S = 0.005     # v25: saturation scale (mirrors dn.hlsl). 0.020 made the gate open on ordinary grain; 0.005 keeps the floor
+                   #       nearly closed while a real firefly (pm ~ 0.010) still saturates the gate
+PERS_RISE = 0.010  # per-frame rise limit (a transient deviation never climbs)
+PERS_G0 = 5.0      # initial logit gain of the persistence feature (learned as net.pg, baked into dn.hlsl PERS_G)
+SUP_T = 0.10       # v23: current-frame support needed before the median candidate is vetoed (mirrors dn.hlsl SUP_T)
+MED_MB_SEP = True  # v25: mb stays a separate constant (baked into dn.hlsl MED_MB) instead of the row bias, so torch.relu(row)
+                   #     is a pure "add more openness" term and cannot destroy the global operating point
+
+
+def set_med_cand(on):
+    global MED_CAND
+    MED_CAND = bool(on)
+
+
+med_e0 = lambda afk: est_base(afk) + 8 + AA_N  # first channel after the 25 aa kernel logits
 # --aa (v9, requires --est): 9 logits (est_base + 8 ..) of a per-display-pixel 3x3 render-sample resampling kernel, added to a
 # bilinear-tent prior. The afk levels are remodulated with each sample's own albedo at render res and resampled with it; the
 # demod estimate uses the resampled albedo. Lets cold frames place edges between samples (anti-aliasing) instead of
@@ -561,6 +681,7 @@ def aa_orient(cat):
     w = (2 * disc / (tr + 1e-6)) * (l1 / (l1 + AA_EDGE[2]))
     return torch.stack([torch.cos(th), torch.sin(th), w], 1)
 NO_SAMPLES = False  # diagnosis: drop the 9 raw-sample KPN candidates
+KPN_DBG = None  # diagnosis: a dict -> step_sr stores the KPN candidate weights 'w' and sources 'src' of the last frame
 # v7 "rf": recurrent filtered history. The learned a-trous filter runs at display res on the albedo-demodulated
 # temporal blend A (history + current candidates); its output is both the frame and the next frame's history.
 # Display head (48 ch): 0..21 as before, 22..29 affinity features, 30..34 per-level bandwidths, 35..39 per-level
@@ -574,26 +695,80 @@ RF_NMAX = 255.0
 RF_G0 = (32.0, 20.0, 20.0)  # initial normal / depth / albedo edge-stopping strengths
 
 
-def af_filter(L, a):
+def _af_level(x, f, b, c, d, m=None):
+    # one 5x5 B3 a-trous level with dilation d (edge clamp); m [B,1,H,W] optional per-sample tap trust
+    B, _, H, W = x.shape
+    h = torch.tensor(AF_H, device=x.device, dtype=x.dtype); k2 = (h.view(5, 1) * h.view(1, 5)).reshape(1, 25, 1, 1)
+    ctr = torch.zeros(1, 25, 1, 1, device=x.device, dtype=x.dtype); ctr[0, 12] = 1
+    un = lambda t: F.unfold(F.pad(t, (2 * d,) * 4, mode='replicate'), 5, dilation=d).view(B, t.shape[1], 25, H, W)
+    fp = un(f); xp = un(x)
+    w = k2 * torch.exp(-b * ((fp - f.unsqueeze(2)) ** 2).sum(1) + ctr * c)
+    if m is not None: w = w * un(m)[:, 0]
+    return (w.unsqueeze(1) * xp).sum(2) / w.sum(1, keepdim=True)
+
+
+def _down2(x):
+    # 2x2 downsample, odd sizes edge-clamped (coarse size = ceil(n / 2)), mirrors dn.hlsl DnAfDown.
+    # AF_TRIM (v13): per-channel trimmed mean of the 4 samples with their maximum dropped - an order statistic, so a lone bright
+    # sample (firefly) is rejected instead of being averaged in. Blocks that run past the image edge (replicate padding, coarse
+    # size odd) keep the plain box mean so both implementations stay identical at the border.
+    H, W = x.shape[-2:]
+    xp = F.pad(x, (0, W % 2, 0, H % 2), mode='replicate')
+    if not AF_TRIM:
+        return F.avg_pool2d(xp, 2)
+    s0, s1, s2, s3 = xp[..., 0::2, 0::2], xp[..., 0::2, 1::2], xp[..., 1::2, 0::2], xp[..., 1::2, 1::2]
+    sm = s0 + s1 + s2 + s3
+    mx = torch.maximum(torch.maximum(s0, s1), torch.maximum(s2, s3))
+    Hc, Wc = sm.shape[-2:]
+    okr = (torch.arange(Hc, device=x.device) * 2 + 1 < H).view(1, 1, Hc, 1)
+    okc = (torch.arange(Wc, device=x.device) * 2 + 1 < W).view(1, 1, 1, Wc)
+    ok = (okr & okc).to(sm.dtype)
+    return ((sm - mx) / 3.0) * ok + (sm / 4.0) * (1.0 - ok)
+
+
+def _af_jbu(yc, fc, f, b, s, xf, c):
+    # joint-bilateral upsampling of a coarse level (scale s) mixed with the fine pixel's own previous-level value xf, like the a-trous
+    # centre tap: 2x2 bilinear taps of fine pixel p at coarse coordinate (p + 0.5) / s - 0.5 (clamped), each weighted by
+    # (1 - k_c) exp(-b_p |f_p - fc_q|^2) (absolute affinity: dissimilar coarse neighbours lose weight to the centre), centre k_c exp(c_p)
+    # with k_c = (3/8)^2 the B3 centre; mirrors dn.hlsl DnAfUp
+    H, W = f.shape[-2:]; h, w = yc.shape[-2:]; dev = f.device
+    def ax(n, nc):
+        u = (torch.arange(n, device=dev, dtype=f.dtype) + 0.5) / s - 0.5; u0 = torch.floor(u)
+        return u0.clamp(0, nc - 1).long(), (u0 + 1).clamp(0, nc - 1).long(), u - u0
+    ya, yb, fy = ax(H, h); xa, xb, fx = ax(W, w)
+    fy = fy.view(1, 1, H, 1); fx = fx.view(1, 1, 1, W)
+    taps = [(ya, xa, (1 - fy) * (1 - fx)), (ya, xb, (1 - fy) * fx), (yb, xa, fy * (1 - fx)), (yb, xb, fy * fx)]
+    g = lambda t, yi, xi: t[:, :, yi.view(H, 1), xi.view(1, W)]
+    kc = AF_H[2] * AF_H[2]; wc = kc * torch.exp(c)
+    num = wc * xf; den = wc
+    for yi, xi, bw_ in taps:
+        wk = (1 - kc) * bw_ * torch.exp(-b * ((f - g(fc, yi, xi)) ** 2).sum(1, keepdim=True)); num = num + wk * g(yc, yi, xi); den = den + wk
+    return num / den
+
+
+def af_filter(L, a, o=None, tp=None):
     # L [B,3,H,W] linear demodulated radiance, a [B,20,H,W] affinity head -> list of AF_LEV filtered images (edge clamp)
     # (the 25 taps of a level are gathered with unfold: ~3x faster than a per-tap loop, mirrors dn.hlsl DnAfLevel)
     f = a[:, 0:AF_FEAT]; bw = F.softplus(a[:, AF_FEAT:AF_FEAT + AF_LEV]); cw = a[:, AF_FEAT + AF_LEV:AF_FEAT + 2 * AF_LEV].clamp(-6, 6)
-    B, _, H, W = L.shape
-    h = torch.tensor(AF_H, device=L.device, dtype=L.dtype); k2 = (h.view(5, 1) * h.view(1, 5)).reshape(1, 25, 1, 1)
-    ctr = torch.zeros(1, 25, 1, 1, device=L.device, dtype=L.dtype); ctr[0, 12] = 1
-    def level(x, f, b, c, d):
-        fp = F.unfold(F.pad(f, (2 * d,) * 4, mode='replicate'), 5, dilation=d).view(B, AF_FEAT, 25, H, W)
-        xp = F.unfold(F.pad(x, (2 * d,) * 4, mode='replicate'), 5, dilation=d).view(B, 3, 25, H, W)
-        w = k2 * torch.exp(-b * ((fp - f.unsqueeze(2)) ** 2).sum(1) + ctr * c)
-        return (w.unsqueeze(1) * xp).sum(2) / w.sum(1, keepdim=True)
+    # v11b outlier prior: o [B,1,H,W] = log1p demod luma minus the max of its 8 neighbours (af_noisy plane 1), tp = (beta, tau):
+    # trust logit a18 - beta * relu(o - tau) (a sample far brighter than all its neighbours loses its weight, own centre tap included)
+    tl = a[:, 18:19] if o is None or tp is None else a[:, 18:19] - tp[0] * F.relu(o - tp[1])
+    m = torch.sigmoid(tl.clamp(-12, 12)) if AF_TRUST else None
     # training: each level is checkpointed on its own, so a backward recompute holds one level's 25-tap intermediates, not all five
     ck = torch.is_grad_enabled() and a.requires_grad
     if ck: from torch.utils.checkpoint import checkpoint
+    run = (lambda fn, *a_: checkpoint(fn, *a_, use_reentrant=False)) if ck else (lambda fn, *a_: fn(*a_))
     outs = []; x = L
-    for l in range(AF_LEV):
-        args_ = (x, f, bw[:, l:l + 1], cw[:, l:l + 1], 1 << l)
-        x = checkpoint(level, *args_, use_reentrant=False) if ck else level(*args_)
+    for l in range(3 if AF_PYR else AF_LEV):
+        x = run(_af_level, x, f, bw[:, l:l + 1], cw[:, l:l + 1], 1 << l, m if l == 0 else None)
         outs.append(x)
+    if AF_PYR:  # levels 3/4: plain (no centre boost) 5x5 dilation-4 filters at 1/2 and 1/4 res (= dilation 8/16, 4x/16x the samples)
+        f2 = _down2(f); b2 = _down2(bw[:, 3:5]); z = torch.zeros_like(b2[:, 0:1])
+        y3 = run(_af_level, _down2(x), f2, b2[:, 0:1], z, 4)
+        f4 = _down2(f2); b4 = _down2(b2)
+        y4 = run(_af_level, _down2(y3), f4, b4[:, 1:2], _down2(z), 4)
+        x = run(_af_jbu, y3, f2, f, bw[:, 3:4], 2, x, cw[:, 3:4]); outs.append(x)
+        outs.append(run(_af_jbu, y4, f4, f, bw[:, 4:5], 4, x, cw[:, 4:5]))
     return outs
 
 
@@ -653,8 +828,15 @@ class TNetSR(nn.Module):
         lay = list(SLAYERS_W if wide else SLAYERS)
         if afk: lay[-1] = (lay[-1][0], SOUT_A, 1)
         if rf: lay[-1] = (lay[-1][0], SOUT_R, 1)
-        if est: lay[-1] = (lay[-1][0], est_base(afk) + 8 + (AA_N if aa else 0), 1)
+        if est: lay[-1] = (lay[-1][0], est_base(afk) + 8 + (AA_N if aa else 0) + (1 if MED_CAND else 0), 1)
         self.convs = nn.ModuleList([nn.Conv2d(ci, co, 3, stride=s, padding=1) for ci, co, s in lay])
+        # v19: a0 starts so that a 2x-over-neighbourhood spike is fully replaced; ga[3] is unused (the knee is fixed)
+        self.ga = (nn.Parameter(torch.tensor([0.8, 0.0, 0.0, 0.0])) if HGATE else None)  # v18: history-median gate coefficients
+        # v20: the median-of-history candidate's logit is the HISTORY logit + a learned per-pixel offset from the head row + mb,
+        # so the pair (history, its median) inherits the well-trained "take this pixel from the history" decision and the new row
+        # only has to learn the *difference*: when is the median better than the history. mb sets the global operating point.
+        self.mb = nn.Parameter(torch.tensor(MED_MB0)) if MED_CAND else None
+        self.pg = nn.Parameter(torch.tensor(PERS_G0)) if MED_CAND else None  # v22: learned gain of the persistence feature
         self.blocks = nn.ModuleList([TfBlock(False) for _ in range(TBLOCKS)])
         for b, s in zip(self.blocks, SSHIFT): b.off = s
         with torch.no_grad():
@@ -663,6 +845,7 @@ class TNetSR(nn.Module):
             if afk: c.bias[22:22 + AF_LEV] = -2.0
             if est: e0 = est_base(afk); c.bias[e0 + 6:e0 + 8] = -3.0
             if aa: c.weight[est_base(afk) + 8:].zero_(); c.bias[est_base(afk) + 8:] = 0  # start from the bilinear prior
+            if MED_CAND: c.weight[med_e0(afk):].zero_(); c.bias[med_e0(afk):] = 0.0  # v20: the level comes from mb, the row learns the difference
             if rf: c.weight[22:].zero_(); c.bias[22:] = 0; c.bias[RF_MIX + 1:RF_MIX + 1 + AF_LEV] = -4.0
         if rf:
             self.rfg = nn.Parameter(torch.tensor(RF_G0).log().view(3, 1).repeat(1, AF_LEV))
@@ -671,6 +854,8 @@ class TNetSR(nn.Module):
             self.af = nn.ModuleList([nn.Conv2d(ci, co, 3, stride=s, padding=1) for ci, co, s in AF_LAYERS])
             with torch.no_grad():
                 a = self.af[-1]; a.weight.mul_(0.1); a.bias.zero_()
+                if AF_TRUST: a.weight[18:].zero_()  # trust logit starts constant (uniform trust = the unweighted filter)
+            if AF_TPL is not None: self.tp = nn.Parameter(torch.tensor([math.log(math.expm1(AF_TPL[0])), AF_TPL[1]]))
 
     def afk_from(self, sd):
         # warm start from a (wide) TNetSR checkpoint: everything copied, the display head widened 24 -> 28 with the new
@@ -744,10 +929,10 @@ class TNetSR(nn.Module):
         if self.wide: z = F.relu(c[10](z))
         return c[-1](z), u0
 
-    def _af(self, u0, xr):
-        return self.af[1](F.relu(self.af[0](torch.cat([u0, xr[:, 4:20]], 1))))
+    def _af(self, u0, xr, nz=None):
+        return self.af[1](F.relu(self.af[0](torch.cat([u0, xr[:, 4:20]] + ([nz] if nz is not None else []), 1))))
 
-    def forward(self, xr, xd, grid, prev=None, tp=None, hv=None, geo=None):
+    def forward(self, xr, xd, grid, prev=None, tp=None, hv=None, geo=None, nz=None):
         from torch.utils.checkpoint import checkpoint
         ck = self.training and torch.is_grad_enabled()  # BPTT over up to 32 frames: recompute activations in backward to stay in VRAM
         run = (lambda f, *a: checkpoint(f, *a, use_reentrant=False)) if ck else (lambda f, *a: f(*a))
@@ -761,7 +946,7 @@ class TNetSR(nn.Module):
         t = t.permute(0, 3, 1, 2)
         out, u0 = run(self._dec, t, d1, e0, grid, xd)
         if self.afk:
-            self.aff = run(self._af, u0, xr)
+            self.aff = run(self._af, u0, xr, nz)
         return out, toks
 
 
@@ -814,6 +999,11 @@ def step_sr(net, cat, jit, st, reset, dw, dh):
     hl = getattr(net, 'rf', False)
     if hl and st['feat'].shape[1] == TFEAT:  # v7: a hidden 9th state channel carries the frame count (warped with the features, not a net input)
         st = dict(st, feat=torch.cat([st['feat'], torch.zeros_like(st['feat'][:, :1])], 1))
+    if AF_VFIX > 0:
+        cat, _fx = vfix(cat, AF_VFIX)
+        global _VFIX_SEEN
+        if _VFIX_SEEN < 6:
+            _VFIX_SEEN += 1; print('  vfix tau %.2f : gated %.4f%% of pixels' % (AF_VFIX, 100 * _fx), flush=True)
     XR, mvr, _, ezr = prep(cat, jit, st['hist'], st['guide'], reset, dw, dh, feat=st['feat'], rmode=True, hard_last=hl)
     XD, _, _, _ = prep(cat, jit, st['hist'], st['guide'], reset, dw, dh, feat=st['feat'], hard_last=hl)  # last: sets LAST_DIS at display res
     if hl:
@@ -827,14 +1017,18 @@ def step_sr(net, cat, jit, st, reset, dw, dh):
     tg = token_geo(XR)
     prev = None if (reset or st['toks'] is None or st.get('tgeo') is None) else st['toks']
     geo = {'tg': tg, 'tgp': st.get('tgeo'), 'ez': ezr[:, 0, ::4, ::4], 'vf': vf}
-    out, toks = net(XR, XD, sr_grid(jit, rw, rh, dw, dh), prev, tp, hv, geo)
+    out, toks = net(XR, XD, sr_grid(jit, rw, rh, dw, dh), prev, tp, hv, geo, nz=af_noisy(cat) if AF_NZ and net.afk else None)
     if getattr(net, 'rf', False):
         return _step_rf(net, out, toks, tg, cat, jit, XD, cw, dw, dh)
     extra = []
     if net.afk:
         def filt(aff, cat, XD, jit, K=None, aidx=None):
             alb = (cat[:, 3:6] + cat[:, 6:9]).clamp(min=AF_ALB_MIN)
-            lv = af_filter(cat[:, 0:3].clamp(min=0) / alb, aff)
+            Lin = cat[:, 0:3].clamp(min=0) / alb
+            if KPN_DBG is not None and 'afin' in KPN_DBG: Lin = KPN_DBG['afin'](Lin)
+            tp_ = _tp(net)
+            lv = af_filter(Lin, aff, af_noisy(cat)[:, 1:2] if tp_ is not None else None, tp_)
+            if KPN_DBG is not None and 'afpost' in KPN_DBG: lv = [KPN_DBG['afpost'](x) for x in lv]
             if K is not None:
                 return tuple(torch.log1p(aa_resample(x * alb, aidx, K).clamp(min=0)) for x in lv)
             g = sr_grid(jit, rw, rh, dw, dh); ad = (XD[:, 11:14] + XD[:, 14:17]).clamp(min=AF_ALB_MIN)
@@ -842,6 +1036,18 @@ def step_sr(net, cat, jit, st, reset, dw, dh):
         extra = [net.aff]  # filtered inside kpn: under checkpointing only the 20-ch affinity map is kept per frame, the candidates are recomputed
         net.aff = None
     want_pen = getattr(net, 'aa', False) and (AA_SIG is not None or AA_EDGE is not None) and torch.is_grad_enabled()
+    pm = None
+    if MED_CAND:  # v22: rise-limited running min of the history's deviation from its own 5x5 median (mirrors dn.hlsl)
+        with torch.no_grad():
+            _h = XD[:, 3:6]
+            _dH = _h - med5c(_h)
+            dvp = _dH.amax(1, keepdim=True)   # v30: signed deviation kept, the reproduction test must look at the same side
+            dvn = (-_dH).amax(1, keepdim=True)
+            dv = torch.maximum(dvp, dvn)
+            dvr = (dv - PERS_DZ).clamp(min=0)
+            _hv = ((XD[:, 17:18] > 0.5) & (XD[:, 18:19] < 0.5) & (XD[:, 19:20] < 0.5))
+            _pr = None if (reset or st.get('pm') is None) else st['pm'].to(dvr)
+            pm = torch.where(_hv, dvr if _pr is None else torch.minimum(_pr + PERS_RISE, dvr), dvr)
     def kpn(out, XD, *ex):
         # the (2R+1)^2 taps / prior / kernel are built in here so that under checkpointing they are recomputed, not stored per frame
         K = None; aidx = None; pen = out.new_zeros(())
@@ -854,19 +1060,65 @@ def step_sr(net, cat, jit, st, reset, dw, dh):
                 sp = (K * aa_taps.d2).sum(1, keepdim=True); sp0 = (aprior.softmax(1) * aa_taps.d2).sum(1, keepdim=True)
                 pen = ((sp0 - sp).clamp(min=0) * cold * (aa_taps.ew if AA_EDGE is not None else 1.0)).mean()
         if ex: ex = filt(ex[0], cat, XD, jit, K, aidx)
-        src = [XD[:, 3:6], XD[:, 0:3] + out[:, 0:3]] + kpn_samples(cat, jit, dw, dh) + list(ex)
+        h0 = XD[:, 3:6]
+        if HGATE:
+            lw = h0.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+            lg = (h0 * lw).sum(1, keepdim=True)
+            u8 = F.pad(lg, (1, 1, 1, 1), mode='replicate').unfold(2, 3, 1).unfold(3, 3, 1)
+            u8 = u8.reshape(lg.shape[0], lg.shape[2], lg.shape[3], 9)
+            lcc = u8[..., 4:5]; nb = torch.cat([u8[..., :4], u8[..., 5:]], -1)
+            f0 = lcc - nb.median(-1, keepdim=True).values   # above own 3x3 neighbourhood (log)
+            f1 = lcc - nb.amax(-1, keepdim=True)[0]         # below every neighbour
+            f2 = nb.std(-1, keepdim=True)                   # local roughness
+            q = net.ga[0].to(lcc) * f0 + net.ga[1].to(lcc) * f1 + net.ga[2].to(lcc) * f2
+            hg = ((q - HGR_B) / HGR_W).clamp(0, 1).permute(0, 3, 1, 2)
+            net.hg_mean = hg.detach().mean(); net.hg_max = hg.detach().amax(); net.hg_f = (hg.detach() > 0.5).float().mean()
+            net.hg_f0 = f0.detach(); net.hg_hg = hg.detach()
+            h0 = h0 + hg * (med3c(h0) - h0)
+        src = [h0, XD[:, 0:3] + out[:, 0:3]] + kpn_samples(cat, jit, dw, dh) + list(ex)
         if net.est:
             alb = (XD[:, 11:14] + XD[:, 14:17]).clamp(min=AF_ALB_MIN)
             if K is not None: alb = aa_resample((cat[:, 3:6] + cat[:, 6:9]).clamp(min=AF_ALB_MIN), aidx, K)
             e0 = est_base(net.afk)
             src += [out[:, e0:e0 + 3], torch.log1p((alb * torch.expm1(out[:, e0 + 3:e0 + 6].clamp(max=12))).clamp(min=0))]
-        w = torch.cat([out[:, 3:4], out[:, 12:22]] + ([out[:, 22:22 + AF_LEV]] if ex else []) + ([out[:, e0 + 6:e0 + 8]] if net.est else []), 1)
+        if MED_CAND: src += [med5c(h0)]  # v20: the network picks between the history and its 5x5 median per pixel
+        # v23: veto the median where the current frame reproduces the history excess. A real thin / bright structure is
+        # re-confirmed by the current frame (the levels reach the same excess over the history median); a firefly frozen in the
+        # history is not. Conservative on purpose: support is the max over the 3 finest levels, and only full support vetoes.
+        pgate = net.pg * (pm / PERS_S).clamp(0, 4) if MED_CAND else None
+        if MED_CAND and ex:
+            with torch.no_grad():
+                mh = med5c(h0)
+                e0 = ex[0] - mh; e1 = ex[1] - mh; e2 = ex[2] - mh
+                eeP = torch.maximum(torch.maximum(e0.amax(1, keepdim=True), e1.amax(1, keepdim=True)), e2.amax(1, keepdim=True))
+                eeN = -torch.minimum(torch.minimum(e0.amin(1, keepdim=True), e1.amin(1, keepdim=True)), e2.amin(1, keepdim=True))
+                ee = torch.where(dvp >= dvn, eeP, eeN)  # only ask the current frame to confirm the side the history deviates to
+                sup = ((ee / dv.clamp(min=1e-4)).clamp(0, 1) / SUP_T).clamp(0, 1)
+                # v30 gates (mirror dn.hlsl): unwrap the 5x5 history neighbourhood once, then
+                #  strc    = neighbours that keep company within 0.70 dv (a corner or a thin line has them, a firefly does not)
+                #  nbMax/nbMin = neighbourhood extremes, used to keep the median off pixels merely part-way up a smooth ramp
+                hs = h0.amax(1, keepdim=True); hm = h0.amin(1, keepdim=True)
+                u = F.pad(h0, (2, 2, 2, 2), mode='replicate').unfold(2, 5, 1).unfold(3, 5, 1)  # B,C,H,W,5,5
+                ab = (h0.unsqueeze(-1).unsqueeze(-1) - u).abs().amax(1)
+                valid = torch.ones_like(ab); valid[..., 2, 2] = 0
+                strc = ((ab < 0.70 * dv.unsqueeze(-1)) & (valid > 0.5)).sum((4, 5), keepdim=False).float()
+                um = (u.amax(1, keepdim=True) * valid + (-1e9) * (1 - valid)).amax((4, 5))
+                un = (u.amin(1, keepdim=True) * valid + (1e9) * (1 - valid)).amin((4, 5))
+                isoGate = (1.0 - strc).clamp(0, 1)
+                extGate = torch.maximum((1.0 + (hs - um) / 0.02).clamp(0, 1), (1.0 + (un - hm) / 0.02).clamp(0, 1))
+            pgate = pgate * (1 - sup) * isoGate * extGate
+        w = torch.cat([out[:, 3:4], out[:, 12:22]] + ([out[:, 22:22 + AF_LEV]] if ex else []) + ([out[:, e0 + 6:e0 + 8]] if net.est else [])
+                      + ([out[:, 3:4] + net.mb + torch.relu(out[:, med_e0(net.afk):med_e0(net.afk) + 1]) + pgate] if MED_CAND else []), 1)
         if NO_SAMPLES == 'cold':  # raw samples only where the pixel has valid same-surface history (no speckle on cold / disoccluded pixels)
             hvd = ((XD[:, 17:18] > 0.5) & (XD[:, 18:19] < 0.5) & (XD[:, 19:20] < 0.5)).float()
             w = torch.cat([w[:, :2], w[:, 2:11] - 1e4 * (1 - hvd), w[:, 11:]], 1)
         elif NO_SAMPLES: w = torch.cat([w[:, :2], w[:, 2:11] - 1e4, w[:, 11:]], 1)
+        if KPN_DBG is not None and 'bias' in KPN_DBG: w = w + KPN_DBG['bias'].to(w).view(1, -1, 1, 1)[:, :w.shape[1]]
         w = w.softmax(1)
-        return sum(w[:, k:k + 1] * s for k, s in enumerate(src)), w[:, 0:1], pen
+        if KPN_DBG is not None: KPN_DBG['w'] = w; KPN_DBG['src'] = src
+        y = sum(w[:, k:k + 1] * s for k, s in enumerate(src))
+        if KPN_DBG is not None and 'post' in KPN_DBG: y = KPN_DBG['post'](y)
+        return y, w[:, 0:1], pen
     global AA_PEN
     if net.training and torch.is_grad_enabled():
         from torch.utils.checkpoint import checkpoint
@@ -874,7 +1126,7 @@ def step_sr(net, cat, jit, st, reset, dw, dh):
     else:
         y, a, pen = kpn(out, XD, *extra)
     AA_PEN = pen if want_pen else None
-    return y, {'hist': y, 'guide': torch.cat([XD[:, 10:11] * 10.0, XD[:, 6:9]], 1), 'feat': torch.tanh(out[:, 4:4 + TFEAT]), 'toks': toks, 'tgeo': tg, 'alpha': a}, XD
+    return y, {'hist': y, 'guide': torch.cat([XD[:, 10:11] * 10.0, XD[:, 6:9]], 1), 'feat': torch.tanh(out[:, 4:4 + TFEAT]), 'toks': toks, 'tgeo': tg, 'alpha': a, 'pm': pm}, XD
 
 
 def rf_count(cw):
@@ -909,6 +1161,11 @@ def _step_rf(net, out, toks, tg, cat, jit, XD, cw, dw, dh):
 
 
 def tfsr_for(sd):
+    global AF_NZ, AF_LAYERS, AF_TPL
+    AF_TPL = (1.0, 0.0) if 'tp' in sd else None  # values come from the state dict
+    if 'af.0.weight' in sd:  # v11 = 36-channel affinity head (noisy inputs + trust + pyramid); otherwise keep any experiment flags but the 32-ch head
+        if sd['af.0.weight'].shape[1] == 36: set_v11(True)
+        else: AF_NZ = False; AF_LAYERS = [(32, 24, 1), (24, 20, 1)]
     no = sd['convs.11.weight'].shape[0] if 'convs.11.weight' in sd else 0; eb = est_base('af.0.weight' in sd)
     na = no - eb - 8
     if na == 25: set_aa(2, AA_SIG, AA_EDGE if AA_EDGE is not None else (0.4, 1.2, 0.01))
@@ -921,6 +1178,8 @@ def export_tfsr(net, path):
     if net.afk:  # v6: the affinity-head convs are appended after the transformer blocks
         with open(path, 'ab') as fo:
             np.concatenate([p for c in net.af for p in _conv_blob(c)]).astype(np.float32).tofile(fo)
+            if getattr(net, 'tp', None) is not None:  # v11b: one float4 (beta, tau, 0, 0) of the trust outlier prior
+                b_, t_ = _tp(net); np.array([b_.item(), t_.item(), 0, 0], np.float32).tofile(fo)
     if getattr(net, 'rf', False):  # v7: the 3 x AF_LEV edge-stopping strengths (already exponentiated) follow the transformer blocks
         with open(path, 'ab') as fo:
             net.rfg.detach().exp().cpu().numpy().astype(np.float32).reshape(-1).tofile(fo)

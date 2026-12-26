@@ -34,6 +34,154 @@ float3 LoadCol(int2 p)
 }
 
 // Gathers the current-frame sample nearest to every display pixel, warps the previous output onto it and builds the 24 input features.
+// v18 B: edge-preserving robust value of the HISTORY field itself (3x3 or 5x5 order statistic on luma; the winning tap's own colour
+// is returned so no colour is invented). The fireflies of v17 are carried by the recurrent state, not by any 1 spp candidate, so the
+// history candidate has to be robustified where the state lives. A median only replaces an isolated 1-2 px excursion and keeps a
+// contour step intact, and unlike a clamp it cannot leave a pedestal / halo behind.
+float3 HistMed3(int2 g, uint W, int2 dmx)
+{
+    float3 v[9]; float l[9];
+    [unroll] for (int jy = -1; jy <= 1; ++jy) [unroll] for (int jx = -1; jx <= 1; ++jx)
+    {
+        const int k = (jy + 1) * 3 + jx + 1;
+        v[k] = gPool[pc.offHist + (uint)clamp(g.y + jy, 0, dmx.y) * W + (uint)clamp(g.x + jx, 0, dmx.x)].rgb;
+        l[k] = dot(v[k], float3(0.299, 0.587, 0.114));
+    }
+    float3 r = v[4];
+    [unroll] for (int k = 0; k < 9; ++k)
+    {
+        int rk = 0;
+        [unroll] for (int j = 0; j < 9; ++j) if (j != k && (l[j] < l[k] || (l[j] == l[k] && j < k))) ++rk;
+        if (rk == 4) r = v[k];
+    }
+    return r;
+}
+// v18 B2: GATED history median. The unconditional median removes the spikes but also flattens every 1-2 px detail, so it is only
+// applied where the history value is an ISOLATED excursion: (a) brighter than the lower median of its 8 neighbours by >= 0.05 in
+// log luma (~5%), (b) at or above the brightest neighbour (log -0.04), (c) no neighbour within 0.10 log (~10%) of it, i.e. the
+// point does not sit on a line / edge / textured surface where a real 1-2 px feature always has a bright neighbour along itself.
+// The replacement value is the colour of the median neighbour: a real pixel value, no far-field pull, no pedestal.
+float3 HistBil(float2 pp, uint W, int2 dmx)
+{
+    const float2 q = pp - 0.5, q0 = floor(q), fr = q - q0;
+    const int2 a = clamp(int2(q0), int2(0, 0), dmx), b = clamp(int2(q0) + 1, int2(0, 0), dmx);
+    const float3 h00 = gPool[pc.offHist + (uint)(a.y * W + a.x)].rgb, h10 = gPool[pc.offHist + (uint)(a.y * W + b.x)].rgb;
+    const float3 h01 = gPool[pc.offHist + (uint)(b.y * W + a.x)].rgb, h11 = gPool[pc.offHist + (uint)(b.y * W + b.x)].rgb;
+    return lerp(lerp(h00, h10, fr.x), lerp(h01, h11, fr.x), fr.y);
+}
+float3 HistRob3(float2 pp, uint W, int2 dmx, float3 hist)
+{
+    const float3 LW = float3(0.299, 0.587, 0.114);
+    float3 v[8]; float l[8];
+    int n = 0;
+    [unroll] for (int jy = -1; jy <= 1; ++jy) [unroll] for (int jx = -1; jx <= 1; ++jx)
+    {
+        if (jx == 0 && jy == 0) continue;
+        v[n] = HistBil(pp + float2(jx, jy), W, dmx);   // same subpixel phase as the centre sample
+        l[n] = dot(v[n], LW); n++;
+    }
+    float3 med = v[3];
+    [unroll] for (int k = 0; k < 8; ++k)
+    {
+        int rk = 0;
+        [unroll] for (int j = 0; j < 8; ++j) if (j != k && (l[j] < l[k] || (l[j] == l[k] && j < k))) ++rk;
+        if (rk == 3) med = v[k];
+    }
+    // neighbour order: 0(-1,-1) 1(-1,0) 2(-1,1) 3(0,-1) 4(0,1) 5(1,-1) 6(1,0) 7(1,1)
+    const float lm = dot(med, LW), lc = dot(hist, LW), TL = 0.05, TM = 0.12;
+    // line / ridge protection: a real 1-2 px wide feature always has a partner along its own axis at (almost) the same level, so any
+    // of the 4 axes with both opposite neighbours within TL of the centre marks the point as structure, not as an isolated spike
+    bool prot = (l[1] >= lc - TL && l[6] >= lc - TL) || (l[3] >= lc - TL && l[4] >= lc - TL) ||
+                (l[0] >= lc - TL && l[7] >= lc - TL) || (l[2] >= lc - TL && l[5] >= lc - TL);
+    float w = saturate((lc - lm - TM) / 0.06);
+    if (prot) w = 0;
+    if (w <= 0.002) return hist;
+    // replacement value: 5x5 order statistic, so a 2-3 px bump (whose own 3x3 median still sits inside the bump) is covered too
+    float3 v5[25]; float l5[25];
+    [unroll] for (int jy5 = -2; jy5 <= 2; ++jy5) [unroll] for (int jx5 = -2; jx5 <= 2; ++jx5)
+    {
+        const int k5 = (jy5 + 2) * 5 + jx5 + 2;
+        v5[k5] = HistBil(pp + float2(jx5, jy5), W, dmx); l5[k5] = dot(v5[k5], LW);
+    }
+    float3 r5 = v5[12];
+    [unroll] for (int k6 = 0; k6 < 25; ++k6)
+    {
+        int rk6 = 0;
+        [unroll] for (int j6 = 0; j6 < 25; ++j6) if (j6 != k6 && (l5[j6] < l5[k6] || (l5[j6] == l5[k6] && j6 < k6))) ++rk6;
+        if (rk6 == 12) r5 = v5[k6];
+    }
+    return lerp(hist, r5, w);
+}
+float3 HistMed5(int2 g, uint W, int2 dmx)
+{
+    float3 v[25]; float l[25];
+    [unroll] for (int jy = -2; jy <= 2; ++jy) [unroll] for (int jx = -2; jx <= 2; ++jx)
+    {
+        const int k = (jy + 2) * 5 + jx + 2;
+        v[k] = gPool[pc.offHist + (uint)clamp(g.y + jy, 0, dmx.y) * W + (uint)clamp(g.x + jx, 0, dmx.x)].rgb;
+        l[k] = dot(v[k], float3(0.299, 0.587, 0.114));
+    }
+    float3 r = v[12];
+    [unroll] for (int k = 0; k < 25; ++k)
+    {
+        int rk = 0;
+        [unroll] for (int j = 0; j < 25; ++j) if (j != k && (l[j] < l[k] || (l[j] == l[k] && j < k))) ++rk;
+        if (rk == 12) r = v[k];
+    }
+    return r;
+}
+
+// v19: learned-dead-zone history-median gate (train/denoiser.py, --hgate). f0 = log-luma of the history sample minus the median
+// of its 8 display-res neighbours; q = a0 * f0 and g = saturate((q - 0.6) / 0.5), so a flat area gets EXACTLY 0 (the v17 function
+// is untouched where nothing is wrong) and only an isolated excursion (>= 2.1x above its own neighbourhood median) is replaced by
+// the median of the history field. The replacement takes the colour of the neighbour whose luma is the median - no new colour is
+// invented - mixed by g. a0 is the learned slope (v19 run: 0.80).
+static const float HG_A0 = 0.80;   // learned slope on f0
+static const float HG_B = 0.35;    // fixed knee
+static const float HG_W = 0.30;    // fixed ramp width
+// v19 C: the baseline is the RENDER-res 3x3 sample level, not a display-res neighbourhood. Measured on bl_bathroom2:
+// at a visible firefly the accumulated history is only ~5% (log 0.05) above its 5x5 display neighbourhood - the spike blob
+// is 2x2 display pixels and the neighbours are the same bright render pixel - but 0.8..1.5 log units above the median of
+// the 3x3 render samples around it, because those are 9 different scene samples (firefly detection is strong at render res).
+// f0 = log-luma(history) - median(log-luma(3x3 render samples)); the replacement is still the 5x5 median of the history field.
+float3 HistGate(float3 hist, int2 g, uint W, int2 dmx, out float gout, int2 s, int2 smax)
+{
+    // 5x5 display-res median of the history field: the colour that replaces the spike
+    float3 v[25]; float l[25];
+    [unroll] for (int jy = -2; jy <= 2; ++jy) [unroll] for (int jx = -2; jx <= 2; ++jx)
+    {
+        const int k = (jy + 2) * 5 + jx + 2;
+        v[k] = gPool[pc.offHist + (uint)clamp(g.y + jy, 0, dmx.y) * W + (uint)clamp(g.x + jx, 0, dmx.x)].rgb;
+        l[k] = dot(v[k], float3(0.299, 0.587, 0.114));
+    }
+    float3 mcol = v[12];
+    [unroll] for (int k2 = 0; k2 < 25; ++k2)
+    {
+        int rk = 0;
+        [unroll] for (int j2 = 0; j2 < 25; ++j2) if (j2 != k2 && (l[j2] < l[k2] || (l[j2] == l[k2] && j2 < k2))) ++rk;
+        if (rk == 12) mcol = v[k2];
+    }
+    // render-res 3x3 sample level
+    float sl[9];
+    [unroll] for (int ry = -1; ry <= 1; ++ry) [unroll] for (int rx = -1; rx <= 1; ++rx)
+    {
+        const int k3 = (ry + 1) * 3 + rx + 1;
+        sl[k3] = dot(log(1.0 + max(LoadCol(clamp(s + int2(rx, ry), int2(0, 0), smax)), 0)), float3(0.299, 0.587, 0.114));
+    }
+    float sm = sl[4];
+    [unroll] for (int k4 = 0; k4 < 9; ++k4)
+    {
+        int rk2 = 0;
+        [unroll] for (int j4 = 0; j4 < 9; ++j4) if (j4 != k4 && sl[j4] < sl[k4]) ++rk2;
+        if (rk2 == 4) sm = sl[k4];
+    }
+    const float f0 = dot(hist, float3(0.299, 0.587, 0.114)) - sm;
+    const float gg = saturate((HG_A0 * f0 - HG_B) / HG_W);
+    gout = gg;
+    if (gg <= 0.0) return hist;
+    return lerp(hist, mcol, gg);
+}
+
 [numthreads(8, 8, 1)]
 void DnPrep(uint3 tid : SV_DispatchThreadID)
 {
@@ -60,7 +208,48 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
     float depth = gDepth.Load(int3(s, 0)).x;
     float2 mv = gMotion.Load(int3(s, 0)).xy;
     float ez = gExpZ.Load(int3(s, 0)).x;
+    // radius-2 border ring (16 taps) of a 5x5 window, and radius-3 border ring (24 taps) of a 7x7 window.
+    const int2 RING[16] = { int2(-2,-2),int2(-1,-2),int2(0,-2),int2(1,-2),int2(2,-2),
+                            int2(2,-1),int2(2,0),int2(2,1),int2(2,2),
+                            int2(1,2),int2(0,2),int2(-1,2),int2(-2,2),
+                            int2(-2,1),int2(-2,0),int2(-2,-1) };
+    const int2 C8[8] = { int2(-1,-1),int2(0,-1),int2(1,-1),int2(-1,0),int2(1,0),int2(-1,1),int2(0,1),int2(1,1) };
     float3 cur = log(1.0 + col);
+    // v15 speck filter (p27 bit11, --sf 4): the same ring bound applied to the CURRENT sample, before it can reach any tap. The
+    // history clamp alone still lets a fresh 1 spp spike in each frame, so the averaged result keeps a 3 px pedestal; bounding the
+    // input sample itself stops that pedestal from ever forming. A line / wide highlight is present on its own ring and passes.
+    if ((pc.p27 & 2048) != 0)
+    {
+        float3 cmx = -1e9;
+        [unroll] for (int kc = 0; kc < 16; ++kc)
+        {
+            const int2 sp2 = clamp(s + RING[kc], int2(0, 0), int2(pc.renderW - 1, pc.renderH - 1));
+            cmx = max(cmx, log(1.0 + LoadCol(sp2)));
+        }
+        cur = min(cur, cmx);
+    }
+    // v15 speck filter (p27 bit12, --sf 8): FILL, not clamp. Clamping to a near ring leaves a 2-3 px pedestal because the ring
+    // itself sits on the blob; here an isolated sample is replaced by the FAR field (radius-4 ring, trimmed mean), so the pixel
+    // takes the value of the wall around it and the blob is flattened instead of smeared. A wide highlight / thin line has a far
+    // field close to its own value and passes the ratio test.
+    if ((pc.p27 & 4096) != 0)
+    {
+        float3 sm = 0; float3 mx = -1e9, mn = 1e9;
+        [unroll] for (int kf = 0; kf < 16; ++kf)
+        {
+            const int2 sf4 = clamp(s + 2 * RING[kf], int2(0, 0), int2(pc.renderW - 1, pc.renderH - 1));
+            float3 v4 = log(1.0 + LoadCol(sf4));
+            sm += v4; mx = max(mx, v4); mn = min(mn, v4);
+        }
+        float3 f4 = (sm - mx - mn) / 14.0;
+        const float3 LW = float3(0.299, 0.587, 0.114);
+        // Fill only where the far field is FLAT (spread < 10%): a smooth wall passes, anything sitting on or near a silhouette does
+        // not, because its radius-4 ring straddles the edge. This is the gate that keeps object outlines intact.
+        float uf = saturate((0.10 - dot(mx - mn, LW)) / 0.05) * saturate((0.10 - dot(mx - f4, LW)) / 0.05);
+        float ls = dot(exp(cur) - 1.0, LW), lfs = max(dot(exp(f4) - 1.0, LW), 1e-3);
+        float wf = uf * saturate((ls / lfs - 1.15) / 0.20);
+        cur = lerp(cur, f4, wf);
+    }
 
     float2 pp = (t + mv) * dsz / rsz;
     float inb = all(pp >= 0) && all(pp < dsz) ? 1.0 : 0.0;
@@ -121,6 +310,102 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
         float kk = 4.0 - 2.5 * saturate((spd - 2.0) / 6.0);
         hist = clamp(hist, m1 - kk * sd, m1 + kk * sd);
     }
+    // v15 A (p27 bit6 / bit7): clamp the CURRENT sample into the reprojected-history 3x3 statistics (mean +- k sigma, log space).
+    // A real specular edge raises the history sigma, so it passes untouched; an isolated per-frame spike sits far outside a tight
+    // history distribution and is pulled back. The box is widened by the current-frame 3x3 sigma and by |current 3x3 mean - history
+    // mean|, so genuinely changing / animated content (stale history) is never held back. Needs a valid same-surface history.
+    if ((pc.p27 & 64) != 0 && inb > 0.5 && dmis < 0.5 && nmis < 0.5)
+    {
+        float3 m1 = 0, m2 = 0; float cnt = 0;
+        [unroll] for (int jy = -1; jy <= 1; ++jy) [unroll] for (int jx = -1; jx <= 1; ++jx)
+        {
+            int2 hp = clamp(g + int2(jx, jy), int2(0, 0), dmax);
+            float3 hv = gPool[pc.offHist + hp.y * W + hp.x].rgb;
+            m1 += hv; m2 += hv * hv; cnt += 1;
+        }
+        m1 /= cnt; float3 hsd = sqrt(max(m2 / cnt - m1 * m1, 0));
+        float3 c1 = 0, c2 = 0; float cc = 0;
+        [unroll] for (int jy = -1; jy <= 1; ++jy) [unroll] for (int jx = -1; jx <= 1; ++jx)
+        {
+            int2 sp = clamp(s + int2(jx, jy), int2(0, 0), int2(pc.renderW - 1, pc.renderH - 1));
+            float3 cv = log(1.0 + LoadCol(sp)); c1 += cv; c2 += cv * cv; cc += 1;
+        }
+        c1 /= cc; float3 csd = sqrt(max(c2 / cc - c1 * c1, 0));
+        float3 wd = 1.5 * max(hsd, csd) + abs(c1 - m1);
+        // bit7: bright side only. A firefly is an excursion upward; clamping the dark side can only cost detail.
+        if ((pc.p27 & 128) != 0) cur = min(cur, m1 + wd);
+        else cur = clamp(cur, m1 - wd, m1 + wd);
+    }
+    // v15 speck filter (p27 bit9, --sf 1): clamp the history value to the maximum of the 5x5 BORDER ring of history samples. Any bright
+    // feature that is smaller than the 5x5 window (i.e. 1-3 px specks) sits above its ring and is cut back to the surrounding level,
+    // while a line / edge / wide highlight is present on its own ring and passes. Applied to the accumulated history only, so the
+    // current frame keeps its detail through the sample / affinity candidates.
+    if ((pc.p27 & 512) != 0)
+    {
+        float3 rmx = -1e9;
+        [unroll] for (int k = 0; k < 16; ++k)
+        {
+            const int2 hp = clamp(g + RING[k], int2(0, 0), dmax);
+            rmx = max(rmx, gPool[pc.offHist + hp.y * W + hp.x].rgb);
+        }
+        hist = min(hist, rmx);
+        // bit10 (--sf 2/3): also bound against the radius-3 ring and keep the tighter of the two, so a 3-4 px blob (whose
+        // own radius-2 ring is still inside the blob) is cut as well, while a long line / wide highlight is present on both
+        // rings and passes untouched.
+        if ((pc.p27 & 1024) != 0)
+        {
+            const int2 RING3[24] = { int2(-3,-3),int2(-2,-3),int2(-1,-3),int2(0,-3),int2(1,-3),int2(2,-3),int2(3,-3),
+                                     int2(3,-2),int2(3,-1),int2(3,0),int2(3,1),int2(3,2),
+                                     int2(3,3),int2(2,3),int2(1,3),int2(0,3),int2(-1,3),int2(-2,3),int2(-3,3),
+                                     int2(-3,2),int2(-3,1),int2(-3,0),int2(-3,-1),int2(-3,-2) };
+            float3 rmx3 = -1e9;
+            [unroll] for (int k3 = 0; k3 < 24; ++k3)
+            {
+                const int2 hp3 = clamp(g + RING3[k3], int2(0, 0), dmax);
+                rmx3 = max(rmx3, gPool[pc.offHist + hp3.y * W + hp3.x].rgb);
+            }
+            hist = min(hist, rmx3);
+        }
+    }
+    // bit13 (--sf 16): same fill for the accumulated history, computed on the far field so the pedestal cannot survive.
+    if ((pc.p27 & 8192) != 0)
+    {
+        float3 shm = 0; float3 hmx = -1e9, hmn = 1e9;
+        [unroll] for (int kh = 0; kh < 16; ++kh)
+        {
+            const int2 hp4 = clamp(g + 2 * RING[kh], int2(0, 0), dmax);
+            float3 hv4 = gPool[pc.offHist + hp4.y * W + hp4.x].rgb;
+            shm += hv4; hmx = max(hmx, hv4); hmn = min(hmn, hv4);
+        }
+        float3 hf4 = (shm - hmx - hmn) / 14.0;
+        const float3 LW = float3(0.299, 0.587, 0.114);
+        float uhf = saturate((0.10 - dot(hmx - hmn, LW)) / 0.05) * saturate((0.10 - dot(hmx - hf4, LW)) / 0.05);
+        float lhs = dot(exp(hist) - 1.0, LW), lhfs = max(dot(exp(hf4) - 1.0, LW), 1e-3);
+        // The history is temporally smoothed, so its own ring looks flat even on a silhouette. Gate on GEOMETRY instead: only fill
+        // where all 8 neighbours sit on the same surface (same depth, same normal). A silhouette, a crease or a thin object always
+        // breaks that test, so outlines are never touched, while a flat wall - however textured - always passes.
+        float ung = 1.0;
+        if (pc.p27 != 0)
+        {
+            float gm = 0.0;
+            const float dz0 = max(depth, 1e-3);
+            [unroll] for (int kg8 = 0; kg8 < 8; ++kg8)
+            {
+                const int2 gp8 = clamp(s + C8[kg8], int2(0, 0), int2(pc.renderW - 1, pc.renderH - 1));
+                float dq = gDepth.Load(int3(gp8, 0)).x;
+                float4 nq = gNrm.Load(int3(gp8, 0));
+                gm = max(gm, abs(dq - depth) / dz0);
+                gm = max(gm, 1.0 - dot(nq.xyz, nr.xyz));
+            }
+            ung = saturate((0.05 - gm) / 0.03);
+        }
+        hist = lerp(hist, hf4, uhf * ung * saturate((lhs / lhfs - 1.15) / 0.20));
+    }
+    // v18 B (p27 bit14 = 3x3 median, bit15 = 5x5 median): the history candidate is taken from the order statistic of the history
+    // field, so a spiked state value can never be selected again. Nothing downstream is clamped; the value is replaced.
+    if ((pc.p27 & 16384) != 0) hist = HistMed3(g, W, dmax);
+    else if ((pc.p27 & 32768) != 0) hist = HistMed5(g, W, dmax);
+    if ((pc.p27 & 65536) != 0) hist = HistRob3(pp, W, dmax, hist);   // gated variant (--hmed 2)
     float4 fA = 0, fB = 0;
     if (pc.p26 != 0)
     {
@@ -283,6 +568,49 @@ float3 Sr10Orient(int2 s)
     return float3(cos(th), sin(th), ew);
 }
 
+// v18 A: robust raw candidate value. Instead of feeding the single 1 spp sample, feed a 3x3 statistic around it:
+//   mode 1 = median (order statistic on luma; the winning tap's own colour is returned, no colour is invented)
+//   mode 2 = trim-mean on luma (drop the brightest and the darkest tap, mean of the remaining 7)
+// Both are edge preserving, so an isolated 1-2 px spike is replaced by its neighbourhood while a real contour keeps its step.
+float3 Sr10RobVal(int2 q, int mode)
+{
+    const int2 smx = int2(pc.renderW - 1, pc.renderH - 1);
+    float3 c[9]; float l[9];
+    [unroll] for (int dy = -1; dy <= 1; ++dy) [unroll] for (int dx = -1; dx <= 1; ++dx)
+    {
+        const int k = (dy + 1) * 3 + dx + 1;
+        c[k] = max(LoadCol(clamp(q + int2(dx, dy), int2(0, 0), smx)), 0);
+        l[k] = dot(c[k], float3(0.2126, 0.7152, 0.0722));
+    }
+    if (mode == 2)
+    {
+        float lmx = l[0], lmn = l[0];
+        [unroll] for (int k = 1; k < 9; ++k) { lmx = max(lmx, l[k]); lmn = min(lmn, l[k]); }
+        float3 s = 0; float n = 0;
+        [unroll] for (int k = 0; k < 9; ++k) if (l[k] > lmn && l[k] < lmx) { s += c[k]; n += 1; }
+        return n > 0.5 ? s / n : (s + c[4]) / (n + 1.0);
+    }
+    int bi = 4;
+    [unroll] for (int k = 0; k < 9; ++k)
+    {
+        int r = 0;
+        [unroll] for (int j = 0; j < 9; ++j) if (j != k && (l[j] < l[k] || (l[j] == l[k] && j < k))) ++r;
+        if (r == 4) bi = k;
+    }
+    return c[bi];
+}
+
+// v22 persistence gate: a firefly that has entered the history (the history is written from the mixed output) sits at the same
+// place for many frames, while grain and real structure do not. The running min of |hist - med5(hist)| therefore separates them,
+// which no single-frame spatial test can do (a firefly is only ~5% above its neighbourhood, the same order as grain).
+static const float PERS_DZ = 0.022;  // deadzone in log radiance
+static const float PERS_S = 0.005;   // a 2% persistent deviation saturates the gate
+static const float PERS_G = 4.6254;     // logit gain added to the median-of-history candidate (v20 ch 61 row)
+static const float PERS_RISE = 0.010;// per-frame rise limit: a transient deviation cannot climb, a persistent one climbs in ~12 frames
+static const float SUP_T = 0.1000;     // v23: how much current-frame support is needed before the median candidate is vetoed
+static const float MED_MB = -5.1000;// v25: global operating point of the median candidate (frozen, mirrors train denoiser MED_MB)
+static const int2 kISO8[8] = { int2(-1, -1), int2(0, -1), int2(1, -1), int2(-1, 0), int2(1, 0), int2(-1, 1), int2(0, 1), int2(1, 1) };
+
 [numthreads(8, 8, 1)]
 void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
 {
@@ -295,11 +623,28 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
     const float4 n0 = gPool[pc.offOut + i], n3 = gPool[pc.offOut + 3 * P + i], n4 = gPool[pc.offOut + 4 * P + i];
     const float4 n5 = gPool[pc.offOut + 5 * P + i], n6 = gPool[pc.offOut + 6 * P + i];
     const float4 n7 = gPool[pc.offOut + 7 * P + i], n8 = gPool[pc.offOut + 8 * P + i];
+    const float4 n15 = gPool[pc.offOut + 15 * P + i];  // v20: n15.y (head ch 61) = weight logit of the median-of-history candidate
     float4 kp[7];
     [unroll] for (int b = 0; b < 7; ++b) kp[b] = gPool[pc.offOut + (9 + b) * P + i];  // 25 kernel logits, ch 36..60
     float3 hist = float3(x0.w, x1.x, x1.y), cur = x0.xyz, albD = float3(x2.w, x3.x, x3.y) + float3(x3.z, x3.w, x4.x);
     const float2 u = (float2(tid.xy) + 0.5) * float2(pc.renderW, pc.renderH) / float2(pc.dispW, pc.dispH) - float2(pc.jx, pc.jy);
     const int2 s = clamp(int2(floor(u)), int2(0, 0), smax);
+    float hgv = 0;
+    if ((pc.p27 & 4) != 0 || (pc.p27 & 2097152) != 0) hist = HistGate(hist, int2(tid.xy), W, int2((int)W - 1, (int)H - 1), hgv, s, smax);  // v19 history-median gate
+
+    // v15 P0 preview: bound the synthesised candidates relative to the local 3x3 mean log radiance m. A single pixel may then sit at
+    // most 1.5x (log +-0.405) above / below its own neighbourhood, so a 1-2 px solid highlight cannot be synthesised; a real highlight
+    // at least 3 px wide raises m itself and passes. p27 bit3 = current+residual, bit4 = the 9 raw samples (2x), bit5 = est radiance.
+    const bool p0syn = (pc.p27 & 8) != 0, p0raw = (pc.p27 & 16) != 0, p0est = (pc.p27 & 32) != 0;
+    float3 mB = 0;
+    if (p0syn || p0raw || p0est)
+    {
+        [unroll] for (int dy = -1; dy <= 1; ++dy) [unroll] for (int dx = -1; dx <= 1; ++dx)
+            mB += log(1.0 + LoadCol(clamp(s + int2(dx, dy), int2(0, 0), smax)));
+        mB *= (1.0 / 9.0);
+    }
+    const float P0K = 0.4055;  // ln 1.5
+    const float P0KR = 0.6931;  // ln 2.0
 
     // ---- the learned 5x5 resampling kernel: anisotropic Gaussian prior (edge-directed) + out ch 36..60
     const float3 ori = Sr10Orient(s);
@@ -332,28 +677,110 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
         [unroll] for (int l = 0; l < 5; ++l) lev[l] += K[k] * al * gPool[pc.wOff + l * AR + o].xyz;
     }
 
-    // ---- 18 candidates: history, current + residual, 9 raw render samples (off on pixels without same-surface history),
-    //      5 affinity levels, est radiance, est irradiance * albedo
-    float cl[18] = { n0.w, n3.x, n3.y, n3.z, n3.w, n4.x, n4.y, n4.z, n4.w, n5.x, n5.y,
-                     n5.z, n5.w, n6.x, n6.y, n6.z, n8.z, n8.w };
+    // ---- 19 candidates: history, current + residual, 9 raw render samples (off on pixels without same-surface history),
+    //      5 affinity levels, est radiance, est irradiance * albedo, 5x5 median of the history field (v20, train/denoiser.py
+    //      --med-cand: the network itself picks, per pixel, between the history and its median)
+    // v22: the history's persistent deviation from its own 5x5 median, carried in the free .w of the history buffer
+    const float3 medH = HistMed5(int2(tid.xy), W, int2((int)W - 1, (int)H - 1));
+    // v29: signed deviation. dv itself is an absolute value, so the gate opens for a dark outlier exactly like for a bright one,
+    // but the reproduction test used to look only at positive excess: a pixel whose history sits *below* its median (a 1px crease,
+    // a seam, a dark under-sampled speck) could never earn a veto, and the bright median was then fed back into the history until
+    // the structure was painted away. Keep the deviation signed and compare on the side the history actually deviates to.
+    const float3 dH = hist - medH;
+    const float dvp = max(max(dH.x, dH.y), dH.z);   // excess over the median (bright outlier)
+    const float dvn = max(max(-dH.x, -dH.y), -dH.z); // deficit below the median (dark outlier)
+    const float dv = max(dvp, dvn);
+    const float dvr = max(dv - PERS_DZ, 0.0);
+    float pmv = min(gPool[pc.offHist + i].w + PERS_RISE, dvr);  // rise-limited min: latches persistent deviation, never transient
+    if (!(x4.y > 0.5 && x4.z < 0.5 && x4.w < 0.5)) pmv = dvr;  // cold pixel: restart the running min
+    // v23 reproduction test: a real thin / bright structure is re-confirmed by the current frame, so the current-frame levels
+    // reach (nearly) the same excess over the history median; a firefly frozen in the history is not re-confirmed by any of them.
+    // Deliberately conservative: the gate only closes when the current frame *fully* supports the excess (max over 3 finest levels).
+    const float3 e0 = log(1.0 + lev[0]) - medH, e1 = log(1.0 + lev[1]) - medH, e2 = log(1.0 + lev[2]) - medH;
+    const float eeP = max(max(max(e0.x, max(e0.y, e0.z)), max(e1.x, max(e1.y, e1.z))), max(e2.x, max(e2.y, e2.z)));
+    const float eeN = -min(min(min(e0.x, min(e0.y, e0.z)), min(e1.x, min(e1.y, e1.z))), min(e2.x, min(e2.y, e2.z)));
+    const float ee = dvp >= dvn ? eeP : eeN;  // v29: only ask the current frame to confirm the side the history deviates to
+    const float sup = saturate(saturate(ee / max(dv, 1e-4)) / SUP_T);  // 1 = the current frame reproduces the history excess
+    // v26 structure test: a firefly is the only outlier in its 5x5 neighbourhood, while the extreme pixel of a bright corner
+    // (window pane, mirror) or of a thin bright line deviates from its median just as strongly and just as persistently, but it
+    // keeps company a few pixels away: the rest of the bright area agrees with it within a fraction of the deviation. Count that
+    // company and veto the median candidate wherever it exists.
+    int strc = 0;
+    float nbMax = -1e9, nbMin = 1e9;  // v29: neighbourhood extremes, to keep the candidate off plain gradients
+    [unroll] for (int b = -2; b <= 2; ++b) [unroll] for (int a = -2; a <= 2; ++a)
+    {
+        if (a == 0 && b == 0) continue;
+        const int2 q = clamp(int2(tid.xy) + int2(a, b), int2(0, 0), int2((int)W - 1, (int)H - 1));
+        const float3 hn = gPool[pc.offHist + (uint)q.y * W + (uint)q.x].rgb;
+        const float3 dd = hist - hn;
+        const float ab = max(max(abs(dd.x), abs(dd.y)), abs(dd.z));
+        const float dk = max(max(dd.x, dd.y), dd.z);
+        // a structure witness must sit on the near side of a gentle plateau; a firefly's neighbour collapses far below it
+        strc += (ab < 0.70 * dv) ? 1 : 0;
+        nbMax = max(nbMax, max(max(hn.x, hn.y), hn.z));
+        nbMin = min(nbMin, min(min(hn.x, hn.y), hn.z));
+    }
+    const float isoGate = saturate(1.0 - 1.0 * (float)strc);  // no company -> unchanged, 1 witness -> half, 2 or more -> off
+    // v29: a firefly is an extremum of its neighbourhood; a pixel part way up a smooth ramp is not, even though it deviates from the
+    // 5x5 median just as much. Keep the candidate off pixels that sit strictly between their neighbours.
+    const float hs = max(max(hist.x, hist.y), hist.z), hm = min(min(hist.x, hist.y), hist.z);
+    const float extGate = max(saturate(1.0 + (hs - nbMax) / 0.02), saturate(1.0 + (nbMin - hm) / 0.02));
+    float cl[19] = { n0.w, n3.x, n3.y, n3.z, n3.w, n4.x, n4.y, n4.z, n4.w, n5.x, n5.y,
+                     n5.z, n5.w, n6.x, n6.y, n6.z, n8.z, n8.w, n0.w + MED_MB + PERS_G * clamp(pmv / PERS_S, 0.0, 4.0) * (1.0 - sup) * isoGate * extGate + max(n15.y, 0.0) };  // v26: + isolation veto on structure corners
     const bool hvd = x4.y > 0.5 && x4.z < 0.5 && x4.w < 0.5;  // inb, !dmis, !nmis: 3x3 cold pixels take no raw samples (--cold-no-samples)
     if (!hvd) [unroll] for (int k = 2; k < 11; ++k) cl[k] -= 1e4;
-    float M = cl[0]; [unroll] for (int k = 1; k < 18; ++k) M = max(M, cl[k]);
+    if ((pc.p27 & 536870912) != 0) cl[14] -= 1e4;  // dbg13 diagnostic: drop coarse level 3
+    if ((pc.p27 & 1073741824) != 0) { cl[14] -= 1e4; cl[15] -= 1e4; }  // dbg14 diagnostic: drop coarse levels 3+4
+    float M = cl[0]; [unroll] for (int k = 1; k < 19; ++k) M = max(M, cl[k]);
     float3 y = 0; float ws = 0;
     const float3 estIrr = max(float3(n7.w, n8.x, n8.y), 0);
-    float3 src[18] = { hist, cur + n0.xyz,
-                       log(1.0 + LoadCol(tc[6])), log(1.0 + LoadCol(tc[7])), log(1.0 + LoadCol(tc[8])),
-                       log(1.0 + LoadCol(tc[11])), log(1.0 + LoadCol(tc[12])), log(1.0 + LoadCol(tc[13])),
-                       log(1.0 + LoadCol(tc[16])), log(1.0 + LoadCol(tc[17])), log(1.0 + LoadCol(tc[18])),
+    // v18 A (p26 bit5 = median, bit6 = trim-mean): the 9 raw candidates come from a robust 3x3 statistic of the sample
+    const int rob = (pc.p26 & 32) ? 1 : (((pc.p26 & 64) ? 2 : 0));
+    float3 rw9[9];
+    [unroll] for (int k = 0; k < 9; ++k)
+    {
+        const int2 q = (k < 3) ? tc[6 + k] : (k < 6 ? tc[8 + k] : tc[10 + k]);
+        rw9[k] = rob ? Sr10RobVal(q, rob) : LoadCol(q);
+    }
+    float3 src[19] = { hist, cur + n0.xyz,
+                       log(1.0 + rw9[0]), log(1.0 + rw9[1]), log(1.0 + rw9[2]),
+                       log(1.0 + rw9[3]), log(1.0 + rw9[4]), log(1.0 + rw9[5]),
+                       log(1.0 + rw9[6]), log(1.0 + rw9[7]), log(1.0 + rw9[8]),
                        log(1.0 + lev[0]), log(1.0 + lev[1]), log(1.0 + lev[2]), log(1.0 + lev[3]), log(1.0 + lev[4]),
-                       n7.xyz, log(1.0 + albK * max(exp(min(estIrr, 12.0)) - 1.0, 0)) };
-    [unroll] for (int k = 0; k < 18; ++k) { const float w = exp(cl[k] - M); y += w * src[k]; ws += w; }
+                       n7.xyz, log(1.0 + albK * max(exp(min(estIrr, 12.0)) - 1.0, 0)),
+                       medH };  // v20 candidate 18: median of the history field
+    // v18 A2 (p26 bit7): the current-frame candidate also comes from the robust 3x3 statistic (+ the learned residual)
+    if ((pc.p26 & 128) != 0 && rob) src[1] = log(1.0 + Sr10RobVal(s, rob)) + n0.xyz;
+    if (p0syn) src[1] = clamp(src[1], mB - P0K, mB + P0K);
+    if (p0est) src[16] = clamp(src[16], mB - P0K, mB + P0K);
+    if (p0raw) [unroll] for (int k = 2; k < 11; ++k) src[k] = clamp(src[k], mB - P0KR, mB + P0KR);
+    [unroll] for (int k = 0; k < 19; ++k) { const float w = exp(cl[k] - M); y += w * src[k]; ws += w; }
     y /= ws;
+    const float pw18 = exp(cl[18] - M) / ws;  // v20: share of the median-of-history candidate at this pixel (--dbg 6)
 
-    gPool[pc.offHist + i] = float4(y, 0);
+    gPool[pc.offHist + i] = float4(y, pmv);  // v22: .w = persistence of the history anomaly
     gPool[pc.offGuide + i] = float4(x2.z * 10.0, x1.z, x1.w, x2.x);
     gPool[pc.p25 + i] = tanh(gPool[pc.offOut + P + i]); gPool[pc.p25 + P + i] = tanh(gPool[pc.offOut + 2 * P + i]);
     oOut[tid.xy] = float4(max(exp(y) - 1.0, 0), 1);
+    // v18 debug: dump one candidate as the image (the state keeps updating normally): --dbg 1 hist, 2 residual |n0|, 3 cur, 4 the strongest candidate
+    if ((pc.p27 & 2097152) != 0) oOut[tid.xy] = float4(hgv, hgv, hgv, 1);  // v19 gate value
+    else if ((pc.p27 & 4194304) != 0) oOut[tid.xy] = float4(pw18, pw18, pw18, 1);
+    else if ((pc.p27 & 8388608) != 0) { const float pv = clamp(pmv / (4.0 * PERS_S), 0.0, 1.0); oOut[tid.xy] = float4(pv, pv, pv, 1); }  // v22 persistence  // v20 median-of-history weight
+    else if ((pc.p27 & 16777216) != 0) oOut[tid.xy] = float4(sup, sup, sup, 1);  // v23 reproduction (1 = current frame supports the excess)
+    else if ((pc.p27 & 33554432) != 0) oOut[tid.xy] = float4(dv > 0.05 ? 1.0 : 0.0, dv > 0.15 ? 1.0 : 0.0, dv > 0.40 ? 1.0 : 0.0, 1);  // v29 dv, three scales
+    else if ((pc.p27 & 131072) != 0) oOut[tid.xy] = float4(max(exp(hist) - 1.0, 0), 1);
+    else if ((pc.p27 & 262144) != 0) oOut[tid.xy] = float4(abs(n0.xyz), 1);
+    else if ((pc.p27 & 524288) != 0) oOut[tid.xy] = float4(max(exp(cur) - 1.0, 0), 1);
+    else if ((pc.p27 & 1048576) != 0)
+    {
+        float bb = cl[0]; [unroll] for (int kd = 1; kd < 19; ++kd) bb = max(bb, cl[kd]);
+        float3 sv = src[0]; [unroll] for (int kd2 = 1; kd2 < 19; ++kd2) if (cl[kd2] >= bb - 0.01) sv = src[kd2];
+        oOut[tid.xy] = float4(max(exp(sv) - 1.0, 0), 1);
+    }
+    // v30 debug: mixture weight shares, to see which candidate owns a pixel (--dbg 10 / 11)
+    else if ((pc.p27 & 67108864) != 0) oOut[tid.xy] = float4(exp(cl[13] - M) / ws, exp(cl[14] - M) / ws, exp(cl[15] - M) / ws, 1);  // shares of level 2 / 3 / 4
+    else if ((pc.p27 & 134217728) != 0) { float sr = 0; [unroll] for (int kr = 2; kr < 11; ++kr) sr += exp(cl[kr] - M) / ws; oOut[tid.xy] = float4(exp(cl[0] - M) / ws, exp(cl[1] - M) / ws, sr, 1); }  // shares of hist / cur / 9 raw
+    else if ((pc.p27 & 268435456) != 0) { const float3 t3 = saturate(lev[3]); const float3 t4 = saturate(lev[4]); oOut[tid.xy] = float4(t3.x, t4.x, saturate(lev[0]).x, 1); }  // dbg12: radiance of level 3 / 4 / 0 (demodulated)
 }
 
 // v6 afk: one level of the learned-affinity a-trous filter at render res (mirrors af_filter in train/denoiser.py). 5x5 B3-spline taps
@@ -379,8 +806,13 @@ void DnAfLevel(uint3 tid : SV_DispatchThreadID)
     const float4 a2 = gPool[pc.wOff + 2 * AR + i], a3 = gPool[pc.wOff + 3 * AR + i], a4 = gPool[pc.wOff + 4 * AR + i];
     const float ar[10] = { a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w, a4.x, a4.y };
     const float bw = ar[lev] > 20.0 ? ar[lev] : log(1.0 + exp(ar[lev]));  // softplus (torch threshold 20)
-    const float cw = exp(clamp(ar[5 + lev], -6.0, 6.0));
+    float cw = exp(clamp(ar[5 + lev], -6.0, 6.0));
+    // v15 specular-softness dial (p26 bit3 / bit4, level 0 only): interpolate the centre boost toward 1, i.e. 1 + (cw-1)*alpha
+    // with alpha 0.7 / 0.4. The fine level is the only one that can keep a 1-2 px highlight sharp, so this softens metal glints
+    // without touching the coarse levels the walls are made of.
+    if (lev == 0 && (pc.p26 & 24)) cw = 1.0 + (cw - 1.0) * ((pc.p26 & 16) ? 0.4 : 0.7);
     const int d = 1 << lev; const int2 mxp = int2(rw - 1, pc.renderH - 1);
+    const bool trust = lev == 0 && (pc.p26 & 1);  // v11: level-0 taps scaled by the learned per-sample trust sigmoid(a18)
     float3 num = 0; float den = 0;
     for (int j = 0; j < 5; ++j)
         for (int k = 0; k < 5; ++k)
@@ -390,10 +822,127 @@ void DnAfLevel(uint3 tid : SV_DispatchThreadID)
             const float4 g0 = gPool[pc.wOff + qi] - f0, g1 = gPool[pc.wOff + AR + qi] - f1;
             float w = AF_H[k] * AF_H[j] * exp(-bw * (dot(g0, g0) + dot(g1, g1)));
             if (j == 2 && k == 2) w *= cw;
+            if (trust)
+            {
+                float tl = gPool[pc.wOff + 4 * AR + qi].z;  // v11b outlier prior (p26 & 2): - beta * relu(l - max8 - tau), beta = bOff, tau = p27 (float bits), offB = DnAfNz output
+                if (pc.p26 & 2) tl -= asfloat(pc.bOff) * max(gPool[pc.offB + 4 * AR + qi].y - asfloat(pc.p27), 0.0);
+                w /= 1.0 + exp(-clamp(tl, -12.0, 12.0));
+            }
             num += w * AfIn(q, lev); den += w;
         }
     gPool[pc.offOut + i] = float4(num / den, 0);
 }
+
+// v11: input B of the affinity head conv = [X render planes 1-4 (copied), noisy-radiance plane] (mirrors af_noisy in train/denoiser.py):
+// l = log1p(mean(col / albedo)), l - max and l - mean of its 8 neighbours (edge clamp), log1p(mean(col)). offA = XR, offOut = 5-plane buffer.
+float AfNzL(int2 q) { const float3 c = LoadCol(q) / Sr10Alb(q); return log(1.0 + (c.x + c.y + c.z) / 3.0); }
+[numthreads(8, 8, 1)]
+void DnAfNz(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= pc.renderW || tid.y >= pc.renderH) return;
+    const uint rw = pc.renderW, AR = rw * pc.renderH, i = tid.y * rw + tid.x;
+    [unroll] for (uint k = 0; k < 4; ++k) gPool[pc.offOut + k * AR + i] = gPool[pc.offA + (k + 1) * AR + i];
+    const int2 p = int2(tid.xy), mxp = int2(rw - 1, pc.renderH - 1);
+    const float l = AfNzL(p);
+    float mx = -1e30, sm = 0;
+    [unroll] for (int j = -1; j <= 1; ++j) [unroll] for (int k = -1; k <= 1; ++k)
+    {
+        if (j == 0 && k == 0) continue;
+        const float v = AfNzL(clamp(p + int2(k, j), int2(0, 0), mxp)); mx = max(mx, v); sm += v;
+    }
+    const float3 c = LoadCol(p);
+    gPool[pc.offOut + 4 * AR + i] = float4(l, l - mx, l - sm / 8.0, log(1.0 + (c.x + c.y + c.z) / 3.0));
+}
+
+// v11 pyramid (levels 3 / 4, mirrors af_filter AF_PYR): a coarse buffer has 5 planes [f0-3, f4-7, (bw3, bw4, -, -), x, y] of outW x outH.
+// DnAfDown = 2x2 box mean (odd sizes edge-clamped, coarse size = ceil(n / 2)) of inW x inH. p25 = 0: from the fine head wOff (f, softplus bw3 / bw4)
+// and the fine level 2 at offB; p25 = 1: from the coarse buffer offA, x taken from its y plane.
+// v13 (p27 bit 2): per-channel trimmed mean with the maximum of the 4 samples dropped (blocks that run past the image edge keep the
+// box mean), mirrors train/denoiser.py _down2 with AF_TRIM.
+[numthreads(8, 8, 1)]
+void DnAfDown(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= pc.outW || tid.y >= pc.outH) return;
+    const uint IA = pc.inW * pc.inH, OA = pc.outW * pc.outH, o = tid.y * pc.outW + tid.x;
+    float4 a0 = 0, a1 = 0, ab = 0, ax = 0, m0 = -1e30, m1 = -1e30, mb = -1e30, mx = -1e30;
+    [unroll] for (uint t = 0; t < 4; ++t)
+    {
+        const uint2 q = min(tid.xy * 2 + uint2(t & 1, t >> 1), uint2(pc.inW - 1, pc.inH - 1));
+        const uint qi = q.y * pc.inW + q.x;
+        float4 v0, v1, vb, vx;
+        if (pc.p25 == 0)
+        {
+            const float b3 = gPool[pc.wOff + 2 * IA + qi].w, b4 = gPool[pc.wOff + 3 * IA + qi].x;
+            v0 = gPool[pc.wOff + qi]; v1 = gPool[pc.wOff + IA + qi];
+            vb = float4(b3 > 20.0 ? b3 : log(1.0 + exp(b3)), b4 > 20.0 ? b4 : log(1.0 + exp(b4)), 0, 0);
+            vx = gPool[pc.offB + qi];
+        }
+        else
+        {
+            v0 = gPool[pc.offA + qi]; v1 = gPool[pc.offA + IA + qi]; vb = gPool[pc.offA + 2 * IA + qi]; vx = gPool[pc.offA + 4 * IA + qi];
+        }
+        a0 += v0; a1 += v1; ab += vb; ax += vx;
+        m0 = max(m0, v0); m1 = max(m1, v1); mb = max(mb, vb); mx = max(mx, vx);
+    }
+    const bool trim = ((pc.p27 & 4) != 0) && (tid.x * 2 + 1 < pc.inW) && (tid.y * 2 + 1 < pc.inH);
+    const float4 o0 = trim ? (a0 - m0) * (1.0 / 3.0) : a0 * 0.25;
+    const float4 o1 = trim ? (a1 - m1) * (1.0 / 3.0) : a1 * 0.25;
+    const float4 ob = trim ? (ab - mb) * (1.0 / 3.0) : ab * 0.25;
+    const float4 ox = trim ? (ax - mx) * (1.0 / 3.0) : ax * 0.25;
+    gPool[pc.offOut + o] = o0; gPool[pc.offOut + OA + o] = o1; gPool[pc.offOut + 2 * OA + o] = ob;
+    gPool[pc.offOut + 3 * OA + o] = float4(ox.xyz, 0);
+}
+
+// Coarse level: 5x5 B3 taps with dilation 4 (edge clamp) on coarse buffer offA (outW x outH) x -> y, bandwidth = plane 2 component p25, no centre boost.
+[numthreads(8, 8, 1)]
+void DnAfLevelC(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= pc.outW || tid.y >= pc.outH) return;
+    const uint cw_ = pc.outW, CA = cw_ * pc.outH, i = tid.y * cw_ + tid.x;
+    const float4 f0 = gPool[pc.offA + i], f1 = gPool[pc.offA + CA + i], bb = gPool[pc.offA + 2 * CA + i];
+    const float bw = pc.p25 == 0 ? bb.x : bb.y;
+    const int2 mxp = int2(cw_ - 1, pc.outH - 1);
+    float3 num = 0; float den = 0;
+    for (int j = 0; j < 5; ++j)
+        for (int k = 0; k < 5; ++k)
+        {
+            const int2 q = clamp(int2(tid.xy) + int2(k - 2, j - 2) * 4, int2(0, 0), mxp);
+            const uint qi = q.y * cw_ + q.x;
+            const float4 g0 = gPool[pc.offA + qi] - f0, g1 = gPool[pc.offA + CA + qi] - f1;
+            const float w = AF_H[k] * AF_H[j] * exp(-bw * (dot(g0, g0) + dot(g1, g1)));
+            num += w * gPool[pc.offA + 3 * CA + qi].xyz; den += w;
+        }
+    gPool[pc.offA + 4 * CA + i] = float4(num / den, 0);
+}
+
+// Joint-bilateral upsampling of coarse buffer offA (inW x inH, scale p26) into render-res level p25 (offOut), mixed with the pixel's own
+// previous level (offB) like the a-trous centre tap: centre k_c exp(cw), 2x2 bilinear coarse taps (1 - k_c) bil exp(-bw |f - f_c|^2), k_c = (3/8)^2.
+[numthreads(8, 8, 1)]
+void DnAfUp(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= pc.renderW || tid.y >= pc.renderH) return;
+    const uint rw = pc.renderW, AR = rw * pc.renderH, i = tid.y * rw + tid.x, lev = pc.p25;
+    const uint CA = pc.inW * pc.inH;
+    const float4 f0 = gPool[pc.wOff + i], f1 = gPool[pc.wOff + AR + i];
+    const float4 a2 = gPool[pc.wOff + 2 * AR + i], a3 = gPool[pc.wOff + 3 * AR + i], a4 = gPool[pc.wOff + 4 * AR + i];
+    const float ab = lev == 3 ? a2.w : a3.x;
+    const float bw = ab > 20.0 ? ab : log(1.0 + exp(ab));
+    const float kc = AF_H[2] * AF_H[2], wc = kc * exp(clamp(lev == 3 ? a4.x : a4.y, -6.0, 6.0));
+    float3 num = wc * gPool[pc.offB + i].xyz; float den = wc;
+    const float2 u = (float2(tid.xy) + 0.5) / (float)pc.p26 - 0.5, u0 = floor(u), fr = u - u0;
+    const int2 mxc = int2(pc.inW - 1, pc.inH - 1);
+    [unroll] for (uint t = 0; t < 4; ++t)
+    {
+        const int2 q = clamp(int2(u0) + int2(t & 1, t >> 1), int2(0, 0), mxc);
+        const uint qi = q.y * pc.inW + q.x;
+        const float bil = ((t & 1) ? fr.x : 1.0 - fr.x) * ((t >> 1) ? fr.y : 1.0 - fr.y);
+        const float4 g0 = gPool[pc.offA + qi] - f0, g1 = gPool[pc.offA + CA + qi] - f1;
+        const float w = (1.0 - kc) * bil * exp(-bw * (dot(g0, g0) + dot(g1, g1)));
+        num += w * gPool[pc.offA + 4 * CA + qi].xyz; den += w;
+    }
+    gPool[pc.offOut + i] = float4(num / den, 0);
+}
+
 
 
 // ------------------------------------------------------------------------------------------------

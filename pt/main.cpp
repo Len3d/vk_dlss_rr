@@ -88,12 +88,14 @@ static float g_scaleOverride = 0;   // >0: custom-denoiser upscale factor overri
 static bool g_ovJit = false; static float g_ovJx = 0, g_ovJy = 0; // forced jitter (dump reference accumulation)
 // adaptive reference: per-pixel display-space standard error target (0 = fixed spp), batch spp, minimum spp; --dump-spp is the max
 static bool g_noPresent = false;
+static bool g_hidden = false;       // batch modes (dump / test / bench): hidden window, no swapchain presents, no error dialog (--show overrides)
 static int g_maskOn = 0; static float g_refNoise = 0; static int g_refBatch = 256, g_refMinSpp = 4096;
 static int g_bench = 0;             // --bench N: GPU timestamp benchmark of every denoiser over N flythrough frames
 static bool g_int8 = true;         // int8 tensor-core convs for the layers where int8 is both lossless and faster (--fp16 disables) (calibrated by train/calib.py)
 static bool g_mma = true;          // fp16 tensor-core (VK_KHR_cooperative_matrix) denoiser kernels; --fp32 selects the original fp32 kernels
 static bool g_svTaa = true;        // SVGF + FSR1 only: jittered rendering + display-res temporal anti-aliasing (key Y, --no-svgf-taa)
-static uint32_t g_dnFix = 0;       // learned denoisers: bit0 = 4-tap same-surface history fetch, bit1 = speed-adaptive history clip (key G)
+static uint32_t g_dnFix = 0; static uint32_t g_srob = 0; static uint32_t g_hmed = 0;   // v18 A: robust raw candidates, 1 = 3x3 median, 2 = 3x3 trim-mean       // learned denoisers: bit0 = 4-tap same-surface history fetch, bit1 = speed-adaptive history clip (key G)
+static uint32_t g_afA = 0;         // v15 specular-softness dial: 0 = off, 8 = alpha 0.7, 16 = alpha 0.4 (level-0 centre boost)
 static bool g_dumpFast = false;     // dump mode: fast mouse-look-like trajectories at 30 FPS
 static bool g_dumpSlow = false;     // dump mode: long, slow walks / orbits (classes 1-2)
 static bool g_dumpFocus = false;    // dump mode: trajectories that orbit and look at the (glossy / mirror) spheres
@@ -111,6 +113,7 @@ static float g_envScaleArg = -1, g_envRot = 0, g_sceneScale = 0, g_expArg = 0, g
 static bool g_authoredCam = false; // scene_info.json supplied the camera: keep it, and expose for the lit pixels only
 static int64_t g_animSeed = -1;     // --anim <seed>: dynamic scene content (anim.h); dump mode: --dump-anim generates one set per sequence
 static bool g_dumpAnim = false;
+static bool g_dumpAnimObjs = false;  // --dump-anim-objs: authored-scene backface tolerance + skip seeds that place no moving objects
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l);
 // keeps the window responsive (no "Not Responding" ghosting) during long non-interactive loops such as reference rendering
@@ -174,10 +177,12 @@ public:
     Buf dnWT; bool dnTfOk = false, useTf = false; uint32_t dnPar = 0;
     uint32_t dnTWOff[8] = {}, dnTBOff[8] = {}, dnTBlk[4] = {}, dnOffTk = 0, dnOffQKV = 0, dnOffAtt = 0, dnOffTT[5] = {}, dnOffFeat = 0, dnOffKV[2][4] = {}, dnOffTG[2] = {};
     // transformer-SR (v4): render-resolution network with a learned upsampling KPN head (dn.hlsl DnFinalSR)
-    VkPipeline psoDnFinalSR = VK_NULL_HANDLE, psoDnAfLevel = VK_NULL_HANDLE, psoDnFinalSR10 = VK_NULL_HANDLE; Buf dnWS; bool dnSROk = false, useTfSR = false;
+    VkPipeline psoDnFinalSR = VK_NULL_HANDLE, psoDnAfLevel = VK_NULL_HANDLE, psoDnFinalSR10 = VK_NULL_HANDLE;
+    VkPipeline psoDnAfNz = VK_NULL_HANDLE, psoDnAfDown = VK_NULL_HANDLE, psoDnAfLevelC = VK_NULL_HANDLE, psoDnAfUp = VK_NULL_HANDLE; Buf dnWS; bool dnSROk = false, useTfSR = false;
     uint32_t srNL = 12; uint32_t dnSWOff[14] = {}, dnSBOff[14] = {}, dnSHOff[14] = {}, dnSBlk[4] = {}, dnSBlkH[4] = {};
     uint32_t srXR = 0, srTA = 0, srE0 = 0, srD1 = 0, srT0 = 0, srG4 = 0, srG = 0, srU1 = 0, srU0 = 0, srZ = 0, srZ2 = 0;
-    bool srAfk = false, srAA = false; uint32_t srAH = 0, srAF = 0, srLv = 0; // v6 affinity levels / v10 learned 5x5 resampling kernel
+    bool srAfk = false, srAA = false, srV11 = false, srTrim = false; uint32_t srAH = 0, srAF = 0, srLv = 0; // v6 affinity levels / v10 learned 5x5 resampling kernel
+    uint32_t srAfB = 0, srC2 = 0, srC4 = 0; bool srTP = false; float srTPb = 0, srTPt = 0; // v11: affinity-head input B (X planes 1-4 + noisy radiance), 1/2- and 1/4-res pyramid buffers
     Buf dnPool, dnW; bool dnWeightsOk = false; bool useCustom = false, noDn = false;
     struct DnPC { uint32_t v[28]; };
     struct DnLayer { uint32_t cinB, coutB; };
@@ -572,6 +577,7 @@ public:
             };
             mkd("DnPrep.spv", "DnPrep", psoDnPrep); mkd("DnConv.spv", "DnConv", psoDnConv); mkd("DnFinal.spv", "DnFinal", psoDnFinal); mkd("DnFinalSR.spv", "DnFinalSR", psoDnFinalSR);
             mkd("DnFinalSR10.spv", "DnFinalSR10", psoDnFinalSR10); mkd("DnAfLevel.spv", "DnAfLevel", psoDnAfLevel);
+            mkd("DnAfNz.spv", "DnAfNz", psoDnAfNz); mkd("DnAfDown.spv", "DnAfDown", psoDnAfDown); mkd("DnAfLevelC.spv", "DnAfLevelC", psoDnAfLevelC); mkd("DnAfUp.spv", "DnAfUp", psoDnAfUp);
             mkd("DnTfQKV.spv", "DnTfQKV", psoTfQKV); mkd("DnTfAttn.spv", "DnTfAttn", psoTfAttn); mkd("DnTfMLP.spv", "DnTfMLP", psoTfMLP);
             if (mmaOk) {
                 auto mkm = [&](const char* file, VkPipeline& pso, uint32_t nt) {
@@ -732,7 +738,11 @@ public:
         stat = { scene.v.size(), scene.i.size(), scene.tm.size(), scene.mats.size(), scene.nOpaque };
         if (g_animSeed >= 0) {
             if (scene.cornell) { bvh.Build(scene); placer.Init(scene, bvh); }
-            anim = GenAnim(scene, stat, bvh, placer, { scene.start }, 1 / 60.f, (uint32_t)g_animSeed, 12.f);
+            const float bf = placer.hasAuth ? std::max(0.2f, placer.authBack) : 0.2f;
+            for (int k = 0; k < 32; ++k, ++g_animSeed) {  // interactive: skip seeds that place no objects
+                anim = GenAnim(scene, stat, bvh, placer, { scene.start }, 1 / 60.f, (uint32_t)g_animSeed, 12.f, bf);
+                if (!anim.objs.empty()) break;
+            }
             AppendAnim(scene, stat, anim);
             printf("Animation seed %lld: %zu objects (%u tris), %zu material anims:%s\n", g_animSeed, anim.objs.size(), anim.nDynT, anim.mats.size(), anim.desc.c_str());
         }
@@ -1062,6 +1072,7 @@ public:
         uint32_t off = 0; size_t total = 0;
         for (int l = 0; l < kDnLayers; ++l) { dnWOff[l] = off; off += kCout[l] * 9 * kCin[l] * 4; dnBOff[l] = off; off += kCout[l]; }
         total = (size_t)off * 16;
+        srTrim = path.find("v13") != std::string::npos;  // v13: trimmed (anti-outlier) coarse downsample, same weight layout as v11b
         std::vector<uint8_t> data; FILE* f = nullptr; fopen_s(&f, path.c_str(), "rb");
         if (f) { fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); data.resize(n); fread(data.data(), 1, n, f); fclose(f); }
         dnWeightsOk = data.size() == total;
@@ -1086,6 +1097,7 @@ public:
         for (int l = 0; l < 8; ++l) { dnTWOff[l] = off; off += kTCout[l] * 9 * kTCin[l] * 4; dnTBOff[l] = off; off += kTCout[l]; }
         for (int b = 0; b < 4; ++b) { dnTBlk[b] = off; off += kTBlockF4; }
         size_t total = (size_t)off * 16;
+        srTrim = path.find("v13") != std::string::npos;  // v13: trimmed (anti-outlier) coarse downsample, same weight layout as v11b
         std::vector<uint8_t> data; FILE* f = nullptr; fopen_s(&f, path.c_str(), "rb");
         if (f) { fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); data.resize(n); fread(data.data(), 1, n, f); fclose(f); }
         dnTfOk = data.size() == total;
@@ -1121,28 +1133,36 @@ public:
     // v10 "afk + est + aa": 61-channel display head (28 afk/est-logit channels + 8 est + 25 kernel logits, zero-padded to 64 = 16 float4
     // planes). Adds the est candidates and the 5x5 edge-directed resampling kernel of dn.hlsl DnFinalSR10 (train/denoiser.py --est --aa --aa-r 2)
     static constexpr uint32_t kSCouta10[14] = { 4, 4, 8, 16, 16, 16, 16, 8, 4, 8, 8, 16, 6, 5 };
+    // v11: the affinity head (layer 12) also sees the noisy radiance (B = X planes 1-4 + 1 plane from dn.hlsl DnAfNz); level-0 tap trust and the
+    // levels 3 / 4 pyramid (DnAfDown / DnAfLevelC / DnAfUp) use the same weights layout otherwise
+    static constexpr uint32_t kSPBv11[14] = { 0, 0, 0, 0, 0, 0, 16, 8, 4, 8, 0, 0, 5, 0 };
     const uint32_t* kSPA = kSPAw; const uint32_t* kSPB = kSPBw; const uint32_t* kSCout = kSCoutw;
     void LoadDnTfSRWeights(const std::string& path) {
+        srTrim = path.find("v13") != std::string::npos;  // v13: trimmed (anti-outlier) coarse downsample, same weight layout as v11b
         std::vector<uint8_t> data; FILE* f = nullptr; fopen_s(&f, path.c_str(), "rb");
         if (f) { fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); data.resize(n); fread(data.data(), 1, n, f); fclose(f); }
-        auto layout = [&](int mode) {  // 0 narrow, 1 wide, 2 wide + affinity filter (v6), 3 v10 (afk + est + aa)
-            const bool wide = mode > 0; srAfk = mode == 2 || mode == 3; srAA = mode == 3;
-            srNL = wide ? 12 : 11; kSPA = srAfk ? kSPAa : wide ? kSPAw : kSPAn; kSPB = srAfk ? kSPBa : wide ? kSPBw : kSPBn;
+        auto layout = [&](int mode) {  // 0 narrow, 1 wide, 2 wide + affinity filter (v6), 3 v10 (afk + est + aa), 4 v11 (v10 + noisy-radiance affinity, trust, pyramid), 5 v11b (v11 + trust outlier prior)
+            const bool wide = mode > 0; srAfk = mode >= 2; srAA = mode >= 3; srV11 = mode >= 4; srTP = mode == 5;
+            srNL = wide ? 12 : 11; kSPA = srAfk ? kSPAa : wide ? kSPAw : kSPAn; kSPB = srV11 ? kSPBv11 : srAfk ? kSPBa : wide ? kSPBw : kSPBn;
             kSCout = srAA ? kSCouta10 : srAfk ? kSCouta : wide ? kSCoutw : kSCoutn;
             uint32_t off = 0;
             auto cv = [&](uint32_t l) { dnSWOff[l] = off; off += kSCout[l] * 9 * (kSPA[l] + kSPB[l]) * 4; dnSBOff[l] = off; off += kSCout[l]; };
             for (uint32_t l = 0; l < srNL; ++l) cv(l);
             for (int b = 0; b < 4; ++b) { dnSBlk[b] = off; off += kTBlockF4; }
             if (srAfk) { cv(12); cv(13); }
+            if (srTP) off += 1;  // float4 (beta, tau, 0, 0)
             return (size_t)off * 16;
         };
         size_t total = layout(0);
         if (data.size() != total) total = layout(1);
         if (data.size() != total) total = layout(2);
         if (data.size() != total) total = layout(3);
+        if (data.size() != total) total = layout(4);
+        if (data.size() != total) total = layout(5);
         dnSROk = data.size() == total;
         if (f && !dnSROk) printf("WARNING: %s has size %zu, expected %zu - ignoring.\n", path.c_str(), data.size(), total);
         if (!dnSROk) data.assign(total, 0);
+        if (srTP) { srTPb = ((const float*)data.data())[total / 4 - 4]; srTPt = ((const float*)data.data())[total / 4 - 3]; }
         std::vector<uint16_t> h; const float* F = (const float*)data.data(); const uint32_t base = (uint32_t)(data.size() / 2);
         for (uint32_t l = 0; l < srNL; ++l) { dnSHOff[l] = base + (uint32_t)h.size(); PackConv(F, dnSWOff[l], kSPA[l], kSPB[l], kSCout[l], h); }
         for (int b = 0; b < 4; ++b) {
@@ -1152,8 +1172,8 @@ public:
         if (srAfk) for (uint32_t l = 12; l < 14; ++l) { dnSHOff[l] = base + (uint32_t)h.size(); PackConv(F, dnSWOff[l], kSPA[l], kSPB[l], kSCout[l], h); }
         AppendHalves(data, h);
         FreeBuf(dnWS); dnWS = Upload(data, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        if (dnSROk) printf("Loaded transformer-SR denoiser weights (%zu KB, %s display-res head)\n", total / 1024,
-                           srAA ? "wide + affinity filter + est + 5x5 aa kernel (v10)" : srAfk ? "wide + affinity filter" : srNL == 12 ? "wide" : "narrow");
+        if (dnSROk) printf("Loaded transformer-SR denoiser weights (%zu KB, %s)\n", total / 1024,
+                           srTrim ? "v11b layout + anti-outlier coarse downsample (v13)" : srTP ? "v11b layout, shipped default v30" : srV11 ? "v10 + noisy-radiance affinity / trust / pyramid (v11)" : srAA ? "wide head + affinity filter + est + 5x5 aa kernel (v10)" : srAfk ? "wide head + affinity filter (v6)" : srNL == 12 ? "wide display-res head" : "narrow display-res head");
     }
 
     void LayoutDenoiser() {
@@ -1172,6 +1192,7 @@ public:
             for (int pp = 0; pp < 2; ++pp) dnOffTG[pp] = take(AR2);
             srU1 = act(32, AR1); srU0 = act(16, AR); srZ = act(srNL == 12 ? 32 : 16, A0); srZ2 = srNL == 12 ? act(32, A0) : 0;
             if (srAfk) { srAH = act(32, AR); srAF = take(5 * AR); srLv = take(5 * AR); }  // affinity hidden / head output (fp32 planar), 5 filter levels
+            if (srV11) { srAfB = take(5 * AR); srC2 = take(5 * AR1); srC4 = take(5 * AR2); }  // fp32 planar
             dnOffOut = take((srAA ? 16 : srAfk ? 7 : 6) * A0); dnOffHist = take(A0); dnOffGuide = take(A0); dnOffFeat = take(2 * A0);
             dnPool = MakeBuffer((VkDeviceSize)o * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
             BeginCmd(); vkCmdFillBuffer(cmd, dnPool.b, 0, VK_WHOLE_SIZE, 0); EndCmd();
@@ -1415,17 +1436,34 @@ public:
         else conv({ 10, srZ, 0, W, H, W, H, 1, 0, 0, dnOffOut });
         if (srAfk) {
             const uint32_t AR = rw * rh;
-            conv({ 12, srU0, srXR + AR, rw, rh, rw, rh, 1, 0, 1, srAH });
+            if (srV11) {  // head input B = X planes 1-4 + noisy-radiance features
+                DnPC c = {}; memcpy(c.v, p.v, 6 * sizeof(uint32_t)); c.v[16] = srXR; c.v[10] = srAfB;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, psoDnAfNz); push(c); vkCmdDispatch(cmd, (rw + 7) / 8, (rh + 7) / 8, 1); Barrier();
+            }
+            conv({ 12, srU0, srV11 ? srAfB : srXR + AR, rw, rh, rw, rh, 1, 0, 1, srAH });
             conv({ 13, srAH, 0, rw, rh, rw, rh, 1, 0, 0, srAF });
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, psoDnAfLevel);
-            for (uint32_t l = 0; l < 5; ++l) {
+            for (uint32_t l = 0; l < (srV11 ? 3u : 5u); ++l) {
                 DnPC c = {}; memcpy(c.v, p.v, 6 * sizeof(uint32_t));
-                c.v[11] = srAF; c.v[16] = srLv + (l == 0 ? 0 : l - 1) * AR; c.v[10] = srLv + l * AR; c.v[25] = l;
+                c.v[11] = srAF; c.v[16] = srLv + (l == 0 ? 0 : l - 1) * AR; c.v[10] = srLv + l * AR; c.v[25] = l; c.v[26] = (srV11 ? (srTP ? 3 : 1) : 0) | g_afA;
+                if (srTP) { c.v[17] = srAfB; memcpy(&c.v[24], &srTPb, 4); memcpy(&c.v[27], &srTPt, 4); }
                 push(c); vkCmdDispatch(cmd, (rw + 7) / 8, (rh + 7) / 8, 1); Barrier();
+            }
+            if (srV11) {  // levels 3 / 4: dilation-4 filters at 1/2 and 1/4 res, joint-bilateral upsampled and mixed with the previous level
+                auto disp = [&](VkPipeline pso, DnPC& c, uint32_t w, uint32_t h) { vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pso); push(c); vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1); Barrier(); };
+                for (uint32_t k = 0; k < 2; ++k) {
+                    const uint32_t cb = k ? srC4 : srC2, cw = k ? r2w : r1w, ch = k ? r2h : r1h;
+                    DnPC c = {}; memcpy(c.v, p.v, 6 * sizeof(uint32_t));
+                    c.v[11] = srAF; c.v[17] = srLv + 2 * AR; c.v[16] = srC2; c.v[12] = k ? r1w : rw; c.v[13] = k ? r1h : rh; c.v[18] = cw; c.v[19] = ch; c.v[10] = cb; c.v[25] = k; c.v[27] = srTrim ? 4 : 0;
+                    disp(psoDnAfDown, c, cw, ch);
+                    c.v[16] = cb; disp(psoDnAfLevelC, c, cw, ch);
+                    c.v[16] = cb; c.v[12] = cw; c.v[13] = ch; c.v[26] = k ? 4 : 2; c.v[25] = 3 + k; c.v[17] = srLv + (2 + k) * AR; c.v[10] = srLv + (3 + k) * AR;
+                    disp(psoDnAfUp, c, rw, rh);
+                }
             }
             TS("tf sr affinity filter (5 levels)");
         }
-        p.v[7] = dnOffX; p.v[27] = g_dnFix; p.v[11] = srAfk ? srLv : 0;
+        p.v[7] = dnOffX; p.v[27] = g_dnFix; p.v[11] = srAfk ? srLv : 0; p.v[26] = 1 | ((g_srob == 1 || g_srob == 3) ? 32u : 0u) | ((g_srob == 2 || g_srob == 4) ? 64u : 0u) | (g_srob >= 3 ? 128u : 0u);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, srAA ? psoDnFinalSR10 : psoDnFinalSR); push(p); vkCmdDispatch(cmd, (W + 7) / 8, (H + 7) / 8, 1);
     }
 
@@ -1595,7 +1633,12 @@ public:
             else if (k == 'N') {  // new random animation set around the current view
                 g_animSeed = g_animSeed < 0 ? 1 : g_animSeed + 1;
                 if (scene.cornell && bvh.nodes.empty()) { bvh.Build(scene); placer.Init(scene, bvh); }  // no animation yet: scene is static-only
-                AnimSet a = GenAnim(scene, stat, bvh, placer, { { camPos.x, camPos.y, camPos.z, yaw, pitch } }, 1 / 60.f, (uint32_t)g_animSeed, 12.f);
+                const float bf = placer.hasAuth ? std::max(0.2f, placer.authBack) : 0.2f;
+                AnimSet a;
+                for (int t = 0; t < 32; ++t, ++g_animSeed) {  // skip seeds that place no objects
+                    a = GenAnim(scene, stat, bvh, placer, { { camPos.x, camPos.y, camPos.z, yaw, pitch } }, 1 / 60.f, (uint32_t)g_animSeed, 12.f, bf);
+                    if (!a.objs.empty()) break;
+                }
                 printf("Animation seed %lld: %zu objects, %zu material anims:%s\n", g_animSeed, a.objs.size(), a.mats.size(), a.desc.c_str());
                 animT = animLastT = 0; ApplyAnim(std::move(a));
             }
@@ -1659,7 +1702,7 @@ public:
         uint32_t imgIdx = 0; bool canPresent = false;
         // reference batches are not presented (list-mode batches hold packed per-replica slots, not an image); the dump loop shows the
         // running per-pixel mean with ShowRefPreview instead
-        if (swap && !g_noPresent) { VkResult ar = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, acquireSem, VK_NULL_HANDLE, &imgIdx); canPresent = ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR; }
+        if (swap && !g_noPresent && !g_hidden) { VkResult ar = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, acquireSem, VK_NULL_HANDLE, &imgIdx); canPresent = ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR; }
 
         BeginCmd();
         if (tsPool) { vkCmdResetQueryPool(cmd, tsPool, 0, kTs); tsN = 0; TS("start"); }
@@ -1727,7 +1770,7 @@ public:
     Buf previewBuf;
     void ShowRefPreview(const std::vector<float>& rgb) {
         PumpMessages();
-        if (!swap || mode >= 0 || g_quit) return;
+        if (!swap || mode >= 0 || g_quit || g_hidden) return;
         const size_t np = (size_t)g_dispW * g_dispH;
         if (previewBuf.size < np * 8) { FreeBuf(previewBuf); previewBuf = MakeBuffer(np * 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true); }
         uint16_t* d = (uint16_t*)previewBuf.map;
@@ -1825,7 +1868,8 @@ public:
         if (!scene.cornell && !g_liveCam) { int cls; bool orb = false; testTraj = GenTrajScene(placer, 4242, 0, std::max(2, total - 2 * hold), false, -1, cls, orb); }
         if (anim.on && !g_liveCam) {  // place the animated objects along the test path
             std::vector<Pose> poses; for (int f = 0; f < total; ++f) { SetTestCamera(f, hold, total); poses.push_back({ camPos.x, camPos.y, camPos.z, yaw, pitch }); }
-            AnimSet a = GenAnim(scene, stat, bvh, placer, poses, 1 / 60.f, anim.seed, total / 60.f);
+            const float bf = placer.hasAuth ? std::max(0.2f, placer.authBack) : 0.2f;
+            AnimSet a = GenAnim(scene, stat, bvh, placer, poses, 1 / 60.f, anim.seed, total / 60.f, bf);
             printf("Test animation (seed %u): %zu objects (%u tris), %zu material anims:%s\n", a.seed, a.objs.size(), a.nDynT, a.mats.size(), a.desc.c_str());
             animT = animLastT = 0; ApplyAnim(std::move(a));
         }
@@ -2220,6 +2264,13 @@ public:
             if (!g_dumpAnim) return;
             const uint32_t as = (uint32_t)seed * 2654435761u + (uint32_t)sq * 40503u + 977u;
             AnimSet a = GenAnim(scene, stat, bvh, placer, traj, animDt, as, traj.size() * animDt);
+            if (g_dumpAnimObjs) {  // deterministic, so --dump-reuse-ref regenerates the same set
+                const float bf = placer.hasAuth ? std::max(0.2f, placer.authBack) : 0.2f;
+                for (uint32_t k = 0; k < 32; ++k) {
+                    a = GenAnim(scene, stat, bvh, placer, traj, animDt, as + k * 7919u, traj.size() * animDt, bf);
+                    if (!a.objs.empty()) break;
+                }
+            }
             printf("  anim seed %u: %zu objects (%u tris), %zu material anims:%s\n", as, a.objs.size(), a.nDynT, a.mats.size(), a.desc.c_str());
             animT = animLastT = 0; ApplyAnim(std::move(a));
         };
@@ -2278,7 +2329,9 @@ public:
             {
                 char mn[512]; sprintf_s(mn, "%s\\s%d_meta.txt", dir.c_str(), sq); FILE* mf = nullptr; fopen_s(&mf, mn, "w");
                 if (mf) { fprintf(mf, "scene %s\nclass %d\norbit %d\npreExp %g\nenv %s\nenvScale %g\nenvRot %g\nseed %d\npose %.4f %.4f %.4f %.4f %.4f\nanim %d %u\nanimDt %g\n", scene.name.c_str(), cls, orbit ? 1 : 0, preExp,
-                                  scene.env.w ? fs::path(scene.env.path).filename().string().c_str() : "none", scene.envScale, g_envRot, seed, traj[0].x, traj[0].y, traj[0].z, traj[0].yaw, traj[0].pitch, anim.on ? 1 : 0, anim.seed, animDt); fclose(mf); }
+                                  scene.env.w ? fs::path(scene.env.path).filename().string().c_str() : "none", scene.envScale, g_envRot, seed, traj[0].x, traj[0].y, traj[0].z, traj[0].yaw, traj[0].pitch, anim.on ? 1 : 0, anim.seed, animDt);
+                          if (anim.on) fprintf(mf, "animObjs %zu\n", anim.objs.size());
+                          fclose(mf); }
             }
             // reference: jittered accumulation of batches of `batch` spp. Adaptive mode (g_refNoise > 0): per-pixel batch-mean statistics give
             // the standard error of the mean, propagated into display space (x/(1+x), gamma 2.2); pixels whose error (or a neighbour's) is
@@ -2429,7 +2482,7 @@ int main(int argc, char** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
     bool debug = false, noDlss = false; int frames = -1; std::string shot; bool autoCamStart = false; int startMode = 1;
-    int testLong = 0; bool test = false, testStatic = false, saveFrames = true; int testFrames = 120, testHold = 24; std::string outDir = "test_out";
+    int testLong = 0; bool test = false, testStatic = false, saveFrames = true, showBatch = false; int testFrames = 120, testHold = 24; std::string outDir = "test_out";
     std::string dumpDir; int dumpSeqs = 8, dumpSeed = 1, dumpFrames = 32, dumpSpp = 32; std::vector<float> dumpScales;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2442,6 +2495,7 @@ int main(int argc, char** argv)
         else if (a == "--mode" && i + 1 < argc) startMode = atoi(argv[++i]);
         else if (a == "--test") test = true;
         else if (a == "--test-static") testStatic = true;
+        else if (a == "--show") showBatch = true;
         else if (a == "--spp" && i + 1 < argc) g_spp = (uint32_t)std::max(1, atoi(argv[++i]));
         else if (a == "--no-dither") g_dither = false;
         else if (a == "--test-long" && i + 1 < argc) testLong = atoi(argv[++i]);
@@ -2454,7 +2508,7 @@ int main(int argc, char** argv)
         else if (a == "--out" && i + 1 < argc) outDir = argv[++i];
         else if (a == "--no-save") saveFrames = false;
         else if (a == "--jitter-sign" && i + 2 < argc) { g_jsx = (float)atof(argv[++i]); g_jsy = (float)atof(argv[++i]); }
-        else if (a == "--denoiser" && i + 1 < argc) { std::string v = argv[++i]; g_denoiser = v == "dlss" ? 1 : v == "none" ? 2 : (v == "transformer" || v == "tf") ? 3 : (v == "tfsr" || v == "tf-sr") ? 5 : v == "svgf" ? 4 : 0; if (v == "tfsr" || v == "tf-sr") g_tfsrModel = "denoiser_tfsr.bin"; if (v == "tfsr10" || v == "tf-sr10") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v10.bin"; } }
+        else if (a == "--denoiser" && i + 1 < argc) { std::string v = argv[++i]; g_denoiser = v == "dlss" ? 1 : v == "none" ? 2 : (v == "transformer" || v == "tf") ? 3 : (v == "tfsr" || v == "tf-sr") ? 5 : v == "svgf" ? 4 : 0; if (v == "tfsr" || v == "tf-sr") g_tfsrModel = "denoiser_tfsr.bin"; if (v == "tfsr10" || v == "tf-sr10") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v10.bin"; } if (v == "tfsr11" || v == "tf-sr11") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v11.bin"; } if (v == "tfsr11b" || v == "tf-sr11b") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v11b.bin"; } if (v == "tfsr11c" || v == "tf-sr11c") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v11c.bin"; } if (v == "tfsr12" || v == "tf-sr12") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v12.bin"; } if (v == "tfsr13" || v == "tf-sr13") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v13.bin"; } if (v == "tfsr15" || v == "tf-sr15") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v15.bin"; } if (v == "tfsr16" || v == "tf-sr16") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v16.bin"; } if (v == "tfsr17" || v == "tf-sr17") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v17.bin"; } }
         else if (a == "--scale" && i + 1 < argc) g_scaleOverride = (float)atof(argv[++i]);
         else if (a == "--dump" && i + 1 < argc) dumpDir = argv[++i];
         else if (a == "--dump-seqs" && i + 1 < argc) dumpSeqs = atoi(argv[++i]);
@@ -2477,12 +2531,21 @@ int main(int argc, char** argv)
         else if (a == "--dump-focus") g_dumpFocus = true;
         else if (a == "--dump-static") g_dumpStatic = true;
         else if (a == "--dump-anim") g_dumpAnim = true;
+        else if (a == "--dump-anim-objs") g_dumpAnim = g_dumpAnimObjs = true;
         else if (a == "--anim" && i + 1 < argc) g_animSeed = _atoi64(argv[++i]);
         else if (a == "--fp32") g_mma = false;
         else if (a == "--int8") g_int8 = true;
         else if (a == "--fp16") g_int8 = false;
         else if (a == "--no-svgf-taa") g_svTaa = false;
-        else if (a == "--dnfix" && i + 1 < argc) g_dnFix = (uint32_t)atoi(argv[++i]) & 3;
+        else if (a == "--dnfix" && i + 1 < argc) g_dnFix = (g_dnFix & 0x38) | ((uint32_t)atoi(argv[++i]) & 3);
+        else if (a == "--p0" && i + 1 < argc) g_dnFix = (g_dnFix & 0xC3) | ((uint32_t)atoi(argv[++i]) & 0x38);  // v15 P0 preview: 8 synth, 16 raw, 32 est
+        else if (a == "--tcl" && i + 1 < argc) { const uint32_t tl = (uint32_t)atoi(argv[++i]) & 3; g_dnFix = (g_dnFix & ~0xC0u) | (tl == 0 ? 0u : tl == 1 ? 64u : 192u); }  // v15 A: temporal history-variance clamp, k 1.5 / 3.0
+        else if (a == "--awa" && i + 1 < argc) { const uint32_t wa = (uint32_t)atoi(argv[++i]) & 3; g_afA = wa == 0 ? 0u : wa == 1 ? 8u : 16u; }  // v15 level-0 centre-boost alpha: 0 off, 1 = 0.7, 2 = 0.4
+        else if (a == "--hgate" && i + 1 < argc) { g_dnFix = (g_dnFix & ~4u) | (atoi(argv[++i]) ? 4u : 0u); }  // v19: gated history-median (learned dead-zone ramp) in DnFinalSR10
+		else if (a == "--hmed" && i + 1 < argc) { g_hmed = (uint32_t)atoi(argv[++i]); g_dnFix = (g_dnFix & ~(16384u | 32768u | 65536u)) | (g_hmed >= 5 ? 32768u : (g_hmed == 2 ? 65536u : (g_hmed ? 16384u : 0u))); }  // v18 B history median
+        else if (a == "--dbg" && i + 1 < argc) { const uint32_t db = (uint32_t)atoi(argv[++i]); g_dnFix = (g_dnFix & ~(131072u | 262144u | 524288u | 1048576u | 2097152u | 4194304u | 8388608u | 16777216u | 33554432u | 67108864u | 134217728u | 268435456u | 536870912u | 1073741824u)) | (db >= 1 && db <= 4 ? (131072u << (db - 1)) : (db == 5 ? 2097152u : (db == 6 ? 4194304u : (db == 7 ? 8388608u : (db == 8 ? 16777216u : (db == 9 ? 33554432u : (db == 10 ? 67108864u : (db == 11 ? 134217728u : (db == 12 ? 268435456u : (db == 13 ? 536870912u : (db == 14 ? 1073741824u : 0u))))))))))); }  // v18 debug candidate dump
+        else if (a == "--srob" && i + 1 < argc) g_srob = (uint32_t)atoi(argv[++i]) % 5;  // v18 A: 0 off, 1 median, 2 trim-mean
+        else if (a == "--sf" && i + 1 < argc) { const uint32_t sf = (uint32_t)atoi(argv[++i]) & 31; g_dnFix = (g_dnFix & ~(512u | 1024u | 2048u | 4096u | 8192u)) | ((sf & 1) ? 512u : 0u) | ((sf & 2) ? 1024u : 0u) | ((sf & 4) ? 2048u : 0u) | ((sf & 8) ? 4096u : 0u) | ((sf & 16) ? 8192u : 0u); }  // v15 isolated-speck filter
         else if (a == "--bench" && i + 1 < argc) g_bench = atoi(argv[++i]);
         else if (a == "--auto") {}
         else if (a == "--autocam") autoCamStart = true;   // start with the auto-camera flythrough on (for --frames/--shot captures in motion)
@@ -2502,7 +2565,8 @@ int main(int argc, char** argv)
         HINSTANCE hi = GetModuleHandle(nullptr);
         WNDCLASSA wc = {}; wc.lpfnWndProc = WndProc; wc.hInstance = hi; wc.lpszClassName = "PTWnd"; wc.hCursor = LoadCursor(nullptr, IDC_ARROW); RegisterClassA(&wc);
         RECT rc = { 0, 0, (LONG)g_dispW, (LONG)g_dispH }; AdjustWindowRect(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-        g_hwnd = CreateWindowA("PTWnd",         "Path Tracer", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, hi, nullptr);
+        g_hidden = !showBatch && (test || testStatic || testLong || g_bench || !dumpDir.empty());
+        g_hwnd = CreateWindowA("PTWnd",         "Path Tracer", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | (g_hidden ? 0 : WS_VISIBLE), CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, hi, nullptr);
 
         App app; std::string dir = ExeDir();
         app.InitVulkan(g_hwnd, debug, !noDlss); app.InitScene(); app.InitPipelines(dir);
@@ -2557,7 +2621,7 @@ int main(int argc, char** argv)
         app.Shutdown();
     } catch (std::exception& e) {
         printf("ERROR: %s\n", e.what());
-        MessageBoxA(nullptr, e.what(), "Error", MB_ICONERROR);
+        if (!g_hidden) MessageBoxA(nullptr, e.what(), "Error", MB_ICONERROR);
         return 1;
     }
     return 0;
