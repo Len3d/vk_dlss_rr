@@ -82,6 +82,7 @@ static bool g_liveCam = false;
 static float g_clampMax = 60.f, g_refClamp = 60.f, g_tfsrClamp = 16.f; static uint32_t g_spp = 1; static bool g_dither = true;
 static std::string g_tfsrModel = "denoiser_tfsr_v10.bin"; // transformer-SR weight file picked by --denoiser (tfsr / tfsr10); v10 is the default
 static float g_forceFrameMs = 0;
+static float g_fixedDt = 0;        // --fixed-dt <sec>: force the per-frame animation step (deterministic headless captures)
 static float g_testPathScale = 1.0f; // fraction of the fly-through path covered; <1 gives realistic sub-pixel-to-few-pixel per-frame motion
 static int g_denoiser = 5;          // 0 = conv U-Net, 1 = DLSS-RR, 2 = none (bilinear), 3 = transformer, 4 = SVGF + FSR1, 5 = transformer-SR (default)
 static float g_scaleOverride = 0;   // >0: custom-denoiser upscale factor override
@@ -2501,6 +2502,7 @@ int main(int argc, char** argv)
         else if (a == "--test-long" && i + 1 < argc) testLong = atoi(argv[++i]);
         else if (a == "--test-live") g_liveCam = true;
         else if (a == "--frame-ms" && i + 1 < argc) g_forceFrameMs = (float)atof(argv[++i]);
+        else if (a == "--fixed-dt" && i + 1 < argc) g_fixedDt = (float)atof(argv[++i]);
         else if (a == "--test-path-scale" && i + 1 < argc) g_testPathScale = (float)atof(argv[++i]);
         else if (a == "--jitter-phases" && i + 1 < argc) g_jitterPhases = (uint32_t)atoi(argv[++i]);
         else if (a == "--test-frames" && i + 1 < argc) testFrames = atoi(argv[++i]);
@@ -2606,12 +2608,12 @@ int main(int argc, char** argv)
             while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessage(&msg); }
             if (g_quit) break;
             auto now = std::chrono::steady_clock::now(); float dt = std::chrono::duration<float>(now - last).count(); last = now;
-            app.HandleKeys(); app.Update(std::min(dt, 0.1f));
+            app.HandleKeys(); app.Update(g_fixedDt > 0 ? g_fixedDt : std::min(dt, 0.1f));
             bool lastFrame = frames > 0 && framesRun + 1 >= frames;
             app.Render(app.shotRequested || (lastFrame && !shot.empty()));
             if (app.shotRequested) { app.shotRequested = false; app.SaveShot("screenshot.bmp"); }
             ++fcount; ++framesRun;
-            if (lastFrame) { if (!shot.empty()) app.SaveShot(shot); break; }
+            if (lastFrame) { if (!shot.empty()) app.SaveShot(shot); printf("capture: animT=%.4f spp=%u framesRun=%d\n", (double)app.animT, g_spp, framesRun); break; }
             double el = std::chrono::duration<double>(now - titleT).count();
             if (el > 0.5) {
                 char t[256]; sprintf_s(t, "PT | %s | %s %ux%u -> %ux%u | %.1f FPS (%.2f ms) | bounces %d | fix %u | T: toggle denoiser", (app.mode < 0 || app.noDn) ? "No denoiser (bilinear)" : app.useSvgf ? (g_svTaa ? "SVGF + FSR1 + TAA" : "SVGF + FSR1") : app.useTfSR ? "Transformer-SR (learned upscaling)" : app.useTf ? "Transformer denoiser" : app.useCustom ? "Custom learned denoiser" : "DLSS-RR", App::ModeName(app.mode), app.renderW, app.renderH, g_dispW, g_dispH, fcount / el, 1000.0 * el / fcount, app.bounces, g_dnFix);

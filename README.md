@@ -191,10 +191,17 @@ low-frequency error -25 % and -21 %. The three rows below are the same kind of
 dump sampled far apart in time (frames 8, 56 and 110 of `bl_bedroom` at 768x432,
 animated objects in front of a moving auto-camera), so the animated object and
 the camera have both moved by a visible amount between rows: the left column is a
-16 spp frame straight out of the path tracer with no denoiser, the right column
-is a single 1 spp frame through the shipped v30 weight and its recurrent history.
-No ghosting on the moving sphere or on the window frames, and the 1 spp grain is
-gone.
+16 spp frame straight out of the path tracer with no denoiser, the right column is
+a single 1 spp frame through the shipped v30 weight and its recurrent history, and
+both sides are the same animation instant because the capture is pinned to a fixed
+1/60 s step (`--fixed-dt`). The 1 spp grain is gone and the static edges hold. The
+two movers show what history costs: the sphere comes out a little soft and the
+orbiting cylinder keeps a faint ghost of where it was one or two frames earlier.
+That is smear, not displacement -- matching the frames back against the raw
+captures puts the denoised frame at its own frame index (best match at 56 and at
+110, not at 54 or 108), so nothing is lagging behind by a whole frame. It is the
+same dynamic residual the dump numbers above report, roughly twice the static one,
+and it is the price a recurrent filter pays at 1 spp.
 
 ![bl_bedroom at 768x432, frames 8 / 56 / 110: raw 16 spp (left) and Transformer-SR v30 at 1 spp (right)](compare_dynamic_scenes.png)
 
@@ -390,12 +397,16 @@ the left):
 cd pt\bin
 PathTracer.exe --scene pb_bistro_vespa --mode 0 --w 1600 --h 900 --frames 160 --spp 16 --no-dlss --denoiser none --shot raw.bmp
 PathTracer.exe --scene pb_bistro_vespa --mode 0 --w 1600 --h 900 --frames 160 --spp 1 --no-dlss --denoiser tfsr --shot v30.bmp
-PathTracer.exe --scene bl_bedroom --anim 1234 --autocam --mode 0 --w 768 --h 432 --frames 56 --spp 16 --no-dlss --denoiser none --shot dyn_raw.bmp
-PathTracer.exe --scene bl_bedroom --anim 1234 --autocam --mode 0 --w 768 --h 432 --frames 56 --spp 1 --no-dlss --denoiser tfsr --shot dyn_v30.bmp
+PathTracer.exe --scene bl_bedroom --anim 1234 --autocam --fixed-dt 0.0166667 --mode 0 --w 768 --h 432 --frames 56 --spp 16 --no-dlss --denoiser none --shot dyn_raw.bmp
+PathTracer.exe --scene bl_bedroom --anim 1234 --autocam --fixed-dt 0.0166667 --mode 0 --w 768 --h 432 --frames 56 --spp 1 --no-dlss --denoiser tfsr --shot dyn_v30.bmp
 ```
 
-(`--frames 8`, `--frames 56` and `--frames 110` give the three dynamic rows; the
-animation is seeded, so the same frame index always lands on the same pose.)
+(`--frames 8`, `--frames 56` and `--frames 110` give the three dynamic rows. A
+seeded animation only lands on the same pose if its clock is pinned: without
+`--fixed-dt` the loop advances it by wall-clock time, so a 16 spp run and a 1 spp
+run end up at slightly different animation instants and the movers no longer line
+up between the two columns. The last frame of every run prints its captured
+`animT`, which is how the two sides are checked against each other.)
 
 ## Requirements
 
