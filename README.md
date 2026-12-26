@@ -203,7 +203,7 @@ captures puts the denoised frame at its own frame index (best match at 56 and at
 same dynamic residual the dump numbers above report, roughly twice the static one,
 and it is the price a recurrent filter pays at 1 spp.
 
-![bl_bedroom at 768x432, frames 8 / 56 / 110: raw 16 spp (left) and Transformer-SR v30 at 1 spp (right)](compare_dynamic_scenes.png)
+![bl_bedroom at 768x432, frames 8 / 56 / 110: raw 16 spp (left) and Transformer-SR v30 at 1 spp (right)](compare_dynamic_scenes.jpg)
 
 One number does move the wrong way and is left as it is rather than re-tuned: the
 hq static flicker metric goes from 0.00055 to 0.00165. On real frames it does not
@@ -381,7 +381,7 @@ the same frame taken after 160 frames of warm-up with an identical camera and th
 same auto pre-exposure, so the only difference is the network - and that it is
 allowed 16 samples to the left panel's one.
 
-![Raw 16 spp vs. Transformer-SR v30 at 1 spp](compare_tfsr_vs_raw.png)
+![Raw 16 spp vs. Transformer-SR v30 at 1 spp](compare_tfsr_vs_raw.jpg)
 
 Residual RMS against a 2 px gaussian falls from 39.5 to 10.4 grey levels, about
 3.8x less high-frequency speckle in the denoised frame even though it sees 16x
