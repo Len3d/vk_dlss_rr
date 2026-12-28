@@ -213,7 +213,7 @@ float3 VideoPattern(uint id, float2 uv, float t, float fw)
 // Coverage materials (alphaMode 3) are kept with probability alphaCutoff, decided by a per-ray seed hashed with the primitive.
 bool AlphaPass(uint prim, float2 bc, uint seed)
 {
-    uint mid = gTriInfo.Load(prim * 8);
+    uint mid = (gTriInfo.Load(prim * 8) & 0x7fffffffu);
     uint4 c = gMats.Load4(mid * MAT_STRIDE + 32), d = gMats.Load4(mid * MAT_STRIDE + 48);
     if (d.y == 3) return (PcgHash(seed ^ (prim * 0x9E3779B9u)) >> 8) * (1.0 / 16777216.0) < asfloat(d.z);
     int texBase = int(c.y);
@@ -308,7 +308,7 @@ bool SwBoxHit(SwBvhNode n, float3 org, float3 invDir, float tMin, float tMax, ou
 // opacity; stochastic camera visibility uses AlphaPass() instead.
 bool SwShadowCutoutRejected(uint prim, float2 bc)
 {
-    const uint mid = gTriInfo.Load(prim * 8);
+    const uint mid = (gTriInfo.Load(prim * 8) & 0x7fffffffu);
     const uint4 c = gMats.Load4(mid * MAT_STRIDE + 32);
     const uint4 d = gMats.Load4(mid * MAT_STRIDE + 48);
     if (d.y != 1 || int(c.y) < 0) return false;
@@ -439,7 +439,7 @@ float3 Transmittance(float3 o, float3 d, float tmax)
         uint prim;
         if (!SwClosestHit(o, d, tMin, tmax, 0, false, hitT, u, v, prim)) break;
 
-        const uint mid = gTriInfo.Load(prim * 8);
+        const uint mid = (gTriInfo.Load(prim * 8) & 0x7fffffffu);
         const Material m = LoadMat(mid);
 
         if (m.alphaMode == 3) {  // constant coverage: fractional opacity
@@ -479,7 +479,7 @@ float3 Transmittance(float3 o, float3 d, float tmax)
         {
             uint prim = q.CandidatePrimitiveIndex() + (q.CandidateGeometryIndex() == 1 ? nOpaque : 0);
             float2 bc = q.CandidateTriangleBarycentrics();
-            uint mid = gTriInfo.Load(prim * 8);
+            uint mid = (gTriInfo.Load(prim * 8) & 0x7fffffffu);
             uint o4 = mid * MAT_STRIDE;
             if (gMats.Load(o4 + 52) == 3) { T *= 1 - asfloat(gMats.Load(o4 + 56)); continue; }  // constant coverage: fractional
             if (!AlphaPass(prim, bc, 0)) continue;
@@ -646,6 +646,7 @@ struct SurfHit
     bool   pureEmitter; // black, untextured emitter: the path ends here
     float  pdfA;        // light-selection pdf per unit area (0: not in the light list)
     float  transmission, ior, coat, coatRough; float3 sigma; bool thin;
+    bool   planar;      // part of a large planar mirror (scene.h MarkMirrors): only these get mirror PSR guides (padM bit 1)
 };
 
 bool IsGlass(SurfHit s, float maxAlpha) { return s.transmission >= 0.5 && s.rough * s.rough <= maxAlpha; }
@@ -655,7 +656,7 @@ SurfHit Shade(Hit h, float3 d, float coneWidth)
     Tri t = LoadTri(h.prim);
     float3 w = float3(1 - h.bc.x - h.bc.y, h.bc.x, h.bc.y);
     uint2 info = gTriInfo.Load2(h.prim * 8);
-    Material m = LoadMat(info.x);
+    Material m = LoadMat(info.x & 0x7fffffffu);
     t.t0 = MatUV(m, t.t0); t.t1 = MatUV(m, t.t1); t.t2 = MatUV(m, t.t2);
     SurfHit s;
     s.pdfA = asfloat(info.y);
@@ -670,6 +671,7 @@ SurfHit Shade(Hit h, float3 d, float coneWidth)
     float3 gc = cross(e1, e2); float a2 = length(gc);
     float3 Nv = t.n0 * w.x + t.n1 * w.y + t.n2 * w.z;
     float3 Ng = a2 > 1e-20 ? gc / a2 : (dot(Nv, Nv) > 0 ? normalize(Nv) : float3(0, 1, 0));
+    s.planar = (info.x >> 31) != 0;  // scene.h MarkMirrors: large flat-shaded coplanar smooth-metal group
     Nv = dot(Nv, Nv) > 1e-12 ? normalize(Nv) : Ng;
     if (dot(Ng, Nv) < 0) Ng = -Ng;            // geometric normal on the vertex-normal side
     s.front = dot(Ng, d) < 0;
@@ -837,6 +839,35 @@ void WriteGuidesPsr(uint2 px, SurfHit s, float3 d, uint seed)
     WriteGuides(px, s, -d, s.pureEmitter, tint, specAdd);
 }
 
+// --mirror-psr (padM bit 0): smooth opaque metal is replaced in the guide buffers by the surface it reflects, placed at its virtual
+// (mirror-image) position: albedo tinted by the mirror reflectance, normal mirrored back, depth / motion of the virtual point.
+bool IsMirror(SurfHit s) { return (padM & 1) != 0 && ((padM & 2) == 0 || s.planar) && s.transmission < 0.5 && s.metal >= 0.9 && s.coat < 0.5 && s.rough * s.rough <= PSR_ALPHA; }
+
+void WriteGuidesMirror(uint2 px, SurfHit s, float3 d, uint seed)
+{
+    const float3 d0 = d; float3 tint = 1; float tv = length(s.P - camPos);
+    float3 mN[4]; uint nm = 0;
+    float3 mDisp = s.prevP - s.P;  // motion of the first mirror itself (moving mirrors carry their virtual image along)
+    for (uint i = 0; i < 4; ++i)
+    {
+        if (!IsMirror(s)) break;
+        Surface su = MakeSurface(s.base, s.metal, s.rough, s.coat, s.coatRough, s.ior);
+        tint *= EnvBRDFApprox(su.f0, s.rough, saturate(dot(s.N, -d)));
+        float3 nd = reflect(d, s.N);
+        float eps = 2e-3 * max(1.0, length(s.P) * 1e-3);
+        Hit h = TraceRay(s.P + s.Ng * (dot(nd, s.Ng) < 0 ? -eps : eps), nd, 1e4, seed + i);
+        mN[nm++] = s.N;
+        if (!h.hit) { WriteSkyGuides(px, d0, saturate(tint)); return; }
+        tv += h.t; d = nd;
+        s = Shade(h, nd, 0);
+    }
+    float3 Nv = s.N, disp = s.prevP - s.P;
+    for (int k = (int)nm - 1; k >= 0; --k) { Nv = reflect(Nv, mN[k]); disp = reflect(disp, mN[k]); }
+    SurfHit sv = s;
+    sv.P = camPos + d0 * tv; sv.prevP = sv.P + disp + mDisp; sv.N = Nv;
+    WriteGuides(px, sv, -d0, s.pureEmitter, saturate(tint), 0);
+}
+
 [numthreads(8, 8, 1)]
 void PT(uint3 tid : SV_DispatchThreadID)
 {
@@ -898,7 +929,7 @@ void PT(uint3 tid : SV_DispatchThreadID)
             if (first) WriteGuides(px, s, V, true);
             break;
         }
-        if (first) { if (IsGlass(s, PSR_ALPHA)) WriteGuidesPsr(px, s, dir, PcgHash(rng.s ^ 0x5bd1e995u)); else WriteGuides(px, s, V, false); }
+        if (first) { if (IsGlass(s, PSR_ALPHA)) WriteGuidesPsr(px, s, dir, PcgHash(rng.s ^ 0x5bd1e995u)); else if (IsMirror(s)) WriteGuidesMirror(px, s, dir, PcgHash(rng.s ^ 0x5bd1e995u)); else WriteGuides(px, s, V, false); }
 
         float eps = 2e-3 * max(1.0, length(s.P) * 1e-3);
         float3 Po = s.P + s.Ng * eps;
@@ -965,7 +996,7 @@ void PT(uint3 tid : SV_DispatchThreadID)
                 if (cosL > 0 && dot(s.N, L) > 0 && dot(s.Ng, L) > 0)
                 {
                     uint2 li = gTriInfo.Load2(lt * 8);
-                    Material lm = LoadMat(li.x);
+                    Material lm = LoadMat(li.x & 0x7fffffffu);
                     float3 Le = lm.emission;
                     float2 luv = MatUV(lm, t.t0 * b0 + t.t1 * b1 + t.t2 * b2);
                     if (lm.texEmis >= 0) Le *= SampleTexL(lm.texEmis, luv, 2).rgb;

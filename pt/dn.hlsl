@@ -131,6 +131,20 @@ float3 HistMed5(int2 g, uint W, int2 dmx)
     return r;
 }
 
+float3 Med25(float3 v[25])
+{
+    float l[25];
+    [unroll] for (int k = 0; k < 25; ++k) l[k] = dot(v[k], float3(0.299, 0.587, 0.114));
+    float3 r = v[12];
+    [unroll] for (int k2 = 0; k2 < 25; ++k2)
+    {
+        int rk = 0;
+        [unroll] for (int j = 0; j < 25; ++j) if (j != k2 && (l[j] < l[k2] || (l[j] == l[k2] && j < k2))) ++rk;
+        if (rk == 12) r = v[k2];
+    }
+    return r;
+}
+
 // v19: learned-dead-zone history-median gate (train/denoiser.py, --hgate). f0 = log-luma of the history sample minus the median
 // of its 8 display-res neighbours; q = a0 * f0 and g = saturate((q - 0.6) / 0.5), so a flat area gets EXACTLY 0 (the v17 function
 // is untouched where nothing is wrong) and only an isolated excursion (>= 2.1x above its own neighbourhood median) is replaced by
@@ -295,6 +309,26 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
         if (den > 0.05) { hist = num / den; dmis = ds / den; nmis = ns / den; [unroll] for (int k = 0; k < 4; ++k) tv[k] /= den; }
         else { dmis = dx; nmis = nx; }
     }
+    // --dhist 4 (p26 bit22): same-surface history fill. A revealed strip is only 1-2 px wide per frame, and its reprojected history
+    // (bilinear taps) belongs to the occluder that just moved away: v30 still gives that history ~75-90% of the weight and the trail
+    // then lives on in the history. Dropping the history instead exposes the raw 1 spp estimate, which pops on every silhouette rim
+    // whose surface flips with the sub-pixel jitter. Fetch the history (and recurrent features) of the nearest previous-frame pixel
+    // of the SAME surface within 5x5 instead: for a revealed strip that is the background pixel right next to it, already converged.
+    bool filled = false; int2 gF = g;
+    if ((pc.p26 & 4194304u) != 0 && pc.reset == 0 && inb > 0.5 && (dmis >= 0.5 || nmis >= 0.5))
+    {
+        float best = 1e9, bd = 1.0, bn = 1.0;
+        [unroll] for (int jy2 = -2; jy2 <= 2; ++jy2) [unroll] for (int jx2 = -2; jx2 <= 2; ++jx2)
+        {
+            const int2 hp = clamp(g + int2(jx2, jy2), int2(0, 0), dmax);
+            const float4 gk = gPool[pc.offGuide + hp.y * W + hp.x];
+            const float dm = saturate(abs(gk.x - ez) / max(ez, 0.05) * 20.0), nm = saturate((1.0 - dot(gk.yzw, nr.xyz)) * 4.0);
+            const float2 dd = float2(hp) + 0.5 - pp;
+            const float cst = dot(dd, dd) + 4.0 * (dm + nm);
+            if (dm < 0.5 && nm < 0.5 && cst < best) { best = cst; gF = hp; bd = dm; bn = nm; }
+        }
+        if (best < 1e8) { hist = gPool[pc.offHist + gF.y * W + gF.x].rgb; dmis = bd; nmis = bn; filled = true; }
+    }
     // fix B (p27 bit1): at high speed clamp history into the current 3x3 neighbourhood (mean +- k sigma, log space), k tightens with speed
     float spd = length(mv * dsz / rsz);
     if ((pc.p27 & 2) != 0 && spd > 2.0)
@@ -410,13 +444,16 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
     if (pc.p26 != 0)
     {
         uint P2 = pc.dispH * W;
-        [unroll] for (int k = 0; k < 4; ++k) { uint ti = tp[k].y * W + tp[k].x; fA += tv[k] * gPool[pc.p25 + ti]; fB += tv[k] * gPool[pc.p25 + P2 + ti]; }
+        if (filled) { const uint tf = gF.y * W + gF.x; fA = gPool[pc.p25 + tf]; fB = gPool[pc.p25 + P2 + tf]; }
+        else [unroll] for (int k = 0; k < 4; ++k) { uint ti = tp[k].y * W + tp[k].x; fA += tv[k] * gPool[pc.p25 + ti]; fB += tv[k] * gPool[pc.p25 + P2 + ti]; }
         float trust = inb * (1.0 - dmis) * (1.0 - nmis); // drop recurrent features warped from a different surface
         fA *= trust; fB *= trust;
     }
     if (pc.reset != 0) { hist = cur; inb = 0; dmis = 1; nmis = 1; fA = 0; fB = 0; }
+    if ((pc.p26 & 256) != 0) { fA = 0; fB = 0; }  // --abl 1 diagnostic: no recurrent features
 
     float mvm = saturate(length(mv * dsz / rsz) / 8.0);
+    if (pc.bOff != 0) mvm = max(mvm, asfloat(pc.bOff));
     uint base = pc.offX + tid.y * oW + tid.x; uint P = oH * oW;
     gPool[base + 0 * P] = float4(cur, hist.r);
     gPool[base + 1 * P] = float4(hist.g, hist.b, nr.x, nr.y);
@@ -425,6 +462,11 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
     gPool[base + 4 * P] = float4(spc.b, inb, dmis, nmis);
     gPool[base + 5 * P] = float4(o.x * 2.0, o.y * 2.0, mvm, rsz.x / dsz.x);
     if (pc.p26 != 0) { gPool[base + 6 * P] = fA; gPool[base + 7 * P] = fB; }
+    // history-anomaly persistence (.w of the history buffer) carried along the motion (nearest tap, identity for a static camera),
+    // so DnFinalSR10 compares this frame's deviation with the previous deviation of the SAME surface point, not of whatever was
+    // at this screen position before a camera move. Separate buffer: DnFinalSR10 overwrites the history in place.
+    // .y = --dhist 4 fill flag: the history is fresh for this surface point, DnFinalSR10 restarts its stabilizer age there.
+    if (!rmode && pc.offB != 0) gPool[pc.offB + tid.y * W + tid.x] = float4(pc.reset != 0 ? 0.0 : gPool[pc.offHist + gF.y * W + gF.x].w, filled ? 1.0 : 0.0, 0, 0);
 }
 
 // A at (p.x, p.y) of the conv input grid. up: 0 = same res, 1 = nearest 2x, 2 = aligned bilinear 2x (fine j at coarse j/2, edge replicate),
@@ -681,7 +723,19 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
     //      5 affinity levels, est radiance, est irradiance * albedo, 5x5 median of the history field (v20, train/denoiser.py
     //      --med-cand: the network itself picks, per pixel, between the history and its median)
     // v22: the history's persistent deviation from its own 5x5 median, carried in the free .w of the history buffer
-    const float3 medH = HistMed5(int2(tid.xy), W, int2((int)W - 1, (int)H - 1));
+    // The 5x5 field is the MOTION-COMPENSATED history written by DnPrep (X planes 0/1), exactly what train/denoiser.py takes the
+    // median of (med5c(XD[:, 3:6])). Reading the previous history buffer at this screen position instead is wrong as soon as the
+    // camera moves (it describes a different scene point: after a mouse flick the median / isolation / extremum gates all fire
+    // at random and the median candidate injects speckles into the history), and it races with the in-place history write below.
+    float3 hv[25];
+    [unroll] for (int hy = -2; hy <= 2; ++hy) [unroll] for (int hx = -2; hx <= 2; ++hx)
+    {
+        const int2 q = clamp(int2(tid.xy) + int2(hx, hy), int2(0, 0), int2((int)W - 1, (int)H - 1));
+        const uint j = (uint)q.y * W + (uint)q.x;
+        const float4 ha = gPool[pc.offX + j], hb = gPool[pc.offX + P + j];
+        hv[(hy + 2) * 5 + hx + 2] = float3(ha.w, hb.x, hb.y);
+    }
+    const float3 medH = Med25(hv);
     // v29: signed deviation. dv itself is an absolute value, so the gate opens for a dark outlier exactly like for a bright one,
     // but the reproduction test used to look only at positive excess: a pixel whose history sits *below* its median (a 1px crease,
     // a seam, a dark under-sampled speck) could never earn a veto, and the bright median was then fed back into the history until
@@ -691,7 +745,7 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
     const float dvn = max(max(-dH.x, -dH.y), -dH.z); // deficit below the median (dark outlier)
     const float dv = max(dvp, dvn);
     const float dvr = max(dv - PERS_DZ, 0.0);
-    float pmv = min(gPool[pc.offHist + i].w + PERS_RISE, dvr);  // rise-limited min: latches persistent deviation, never transient
+    float pmv = min((pc.offB != 0 ? gPool[pc.offB + i].x : gPool[pc.offHist + i].w) + PERS_RISE, dvr);  // rise-limited min: latches persistent deviation, never transient
     if (!(x4.y > 0.5 && x4.z < 0.5 && x4.w < 0.5)) pmv = dvr;  // cold pixel: restart the running min
     // v23 reproduction test: a real thin / bright structure is re-confirmed by the current frame, so the current-frame levels
     // reach (nearly) the same excess over the history median; a firefly frozen in the history is not re-confirmed by any of them.
@@ -710,8 +764,7 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
     [unroll] for (int b = -2; b <= 2; ++b) [unroll] for (int a = -2; a <= 2; ++a)
     {
         if (a == 0 && b == 0) continue;
-        const int2 q = clamp(int2(tid.xy) + int2(a, b), int2(0, 0), int2((int)W - 1, (int)H - 1));
-        const float3 hn = gPool[pc.offHist + (uint)q.y * W + (uint)q.x].rgb;
+        const float3 hn = hv[(b + 2) * 5 + a + 2];
         const float3 dd = hist - hn;
         const float ab = max(max(abs(dd.x), abs(dd.y)), abs(dd.z));
         const float dk = max(max(dd.x, dd.y), dd.z);
@@ -729,8 +782,129 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
                      n5.z, n5.w, n6.x, n6.y, n6.z, n8.z, n8.w, n0.w + MED_MB + PERS_G * clamp(pmv / PERS_S, 0.0, 4.0) * (1.0 - sup) * isoGate * extGate + max(n15.y, 0.0) };  // v26: + isolation veto on structure corners
     const bool hvd = x4.y > 0.5 && x4.z < 0.5 && x4.w < 0.5;  // inb, !dmis, !nmis: 3x3 cold pixels take no raw samples (--cold-no-samples)
     if (!hvd) [unroll] for (int k = 2; k < 11; ++k) cl[k] -= 1e4;
+    // --dhist (p26 bit20): on a disoccluded pixel the reprojected history (and its 5x5 median) belongs to the occluder that just moved
+    // away, yet v30 still gives it ~75-90% of the weight, so every revealed strip starts with the occluder's colour and the history
+    // carries it on as a translucent trail behind moving silhouettes. Take the history candidates away there (fresh start, as DLSS does).
+    // Mode 1 drops unconditionally; modes 2/3 (bits 20-21) only where the history also contradicts the current frame's fine edge-aware
+    // level 2 by more than 0.1 / 0.2 (log): on a silhouette whose 1-px rim flips surface with the sub-pixel jitter, history and level 2
+    // are both the same fg/bg blend and agree, so the edge keeps its accumulated anti-aliasing; a revealed strip does not agree.
+    const uint dhm = (pc.p26 >> 20) & 3u;
+    if (dhm != 0 && !hvd)
+    {
+        const float3 dg = abs(log(1.0 + max(lev[2], 0.0)) - hist);
+        const float gT = dhm == 3u ? 0.2 : 0.1;
+        const float wd = dhm == 1u ? 1.0 : saturate((max(max(dg.x, dg.y), dg.z) - gT) / gT);
+        cl[0] -= 20.0 * wd; cl[18] -= 20.0 * wd;
+    }
+    if (pc.outPlanes != 0 && hvd) cl[0] += asfloat(pc.outPlanes) * saturate(8.0 * gPool[pc.offX + 5 * P + i].z);  // --hbias experiment
+    if (pc.stride != 0 && hvd) { const float cb = asfloat(pc.stride) * saturate(8.0 * gPool[pc.offX + 5 * P + i].z); cl[14] -= cb; cl[15] -= cb; }  // --cbias experiment
+    float3 cgClamp[2] = { float3(0, 0, 0), float3(0, 0, 0) };
+    bool cgOn = false;
+    float ageW = 1.0, ageV = -1.0, staleV = 0.0, specV = 0.0; bool dfillV = false;
+    if (pc.planesB != 0)
+    {   // --cage N: per-pixel history age (frames of uninterrupted same-surface history), carried along the motion. A freshly revealed
+        // strip starts from a single-frame estimate; holding the coarse levels to that young history freezes its error into streaks,
+        // so the coarse clamp / gate below only phases in once the history is old enough (from N/4 to N frames).
+        float pa = 0.0, pe = 0.0;
+        const bool dfill = pc.offB != 0 && gPool[pc.offB + i].y > 0.5;  // --dhist 4: history taken from a neighbouring pixel, start over
+        dfillV = dfill;
+        const float2 q = float2(tid.xy) + gMotion.Load(int3(s, 0)).xy * float2(W, H) / float2(rw, rh);
+        if (hvd && !dfill && pc.inW == 0 && all(q >= -0.5) && all(q <= float2(W, H) - 0.5))
+        {   // max over the bilinear footprint: a 1-px history reject on an edge must not spread its reset into the surroundings
+            const float2 q0 = floor(q), fq = q - q0;
+            const int2 dm = int2((int)W - 1, (int)H - 1), a0 = clamp(int2(q0), int2(0, 0), dm), a1 = clamp(int2(q0) + 1, int2(0, 0), dm);
+            const float4 A00 = gPool[pc.planesA + a0.y * W + a0.x], A10 = gPool[pc.planesA + a0.y * W + a1.x];
+            const float4 A01 = gPool[pc.planesA + a1.y * W + a0.x], A11 = gPool[pc.planesA + a1.y * W + a1.x];
+            pa = max(max(A00.x, A10.x), max(A01.x, A11.x));
+            pe = lerp(lerp(A00.y, A10.y, fq.x), lerp(A01.y, A11.y, fq.x), fq.y);
+        }
+        const float age = hvd ? min(pa + 1.0, 255.0) : 0.0;
+        // --cstale T: running mean (carried along the motion) of the signed log-luma gap between the current frame's fine edge-aware
+        // level 2 and the history. Noise and coarse-grid bleed average out; a history that lags the scene (disocclusion trail,
+        // smear behind a moving silhouette) keeps a persistent gap. Release the clamp / gate there, so the current frame can
+        // correct the history instead of being held to it.
+        const float dl = dot(log(1.0 + max(lev[2], 0.0)) - hist, float3(0.2126, 0.7152, 0.0722));
+        const float ema = hvd ? lerp(pe, dl, 0.3) : 0.0;
+        gPool[pc.planesB + i] = float4(age, ema, 0, 0); ageV = age;
+        const float N = asfloat(pc.outW);
+        ageW = saturate((age - 0.25 * N) / max(0.75 * N, 1.0));
+        const float T0 = asfloat(pc.outH);
+        if (T0 > 0.0) { staleV = saturate((abs(ema) - T0) / T0); ageW *= 1.0 - staleV; }
+        // --cspec K: view-dependent shading does not follow the surface motion vectors. Under camera motion a glossy reflection
+        // slides across the surface, so the reprojected history is stale there and holding the coarse levels to it freezes the old
+        // reflection (bright / dark lagging patches on the wood floor, counter tops). Release by specular fraction x glossiness x motion.
+        const float KS = asfloat(pc.bOff);
+        if (KS > 0.0)
+        {
+            const float3 LWs = float3(0.2126, 0.7152, 0.0722);
+            const float ls = dot(float3(x3.z, x3.w, x4.x), LWs), ld = dot(float3(x2.w, x3.x, x3.y), LWs);
+            const float gl = saturate((0.6 - x2.y) / 0.4);
+            specV = saturate(floor(KS) * ls / max(ls + ld, 1e-3) * gl) * saturate(8.0 * gPool[pc.offX + 5 * P + i].z);
+            // fractional part b in (0,1): partial release. The clamped coarse value then follows the current frame by b per frame
+            // (bounded lag of ~1/b frames) while its noise is damped by b, instead of the full noise of an unclamped coarse level.
+            const float b = frac(KS);
+            specV *= b > 0.0 ? b : 1.0;
+            ageW *= 1.0 - specV;
+        }
+    }
+    if (pc.inH != 0 && hvd)
+    {   // --cgate: the coarse levels (1/2, 1/4 res, bilateral upsampled) bleed bright areas across edges, and the bleed changes from
+        // frame to frame as the content slides over the coarse grid. Where a coarse level disagrees with BOTH the history (so it is
+        // not mere noise the history already averaged out) and the finer, edge-aware level 2 (so it is not a real lighting change
+        // that the current frame confirms), it is bleed: take its weight away.
+        const float gv = asfloat(pc.inH);
+        const float3 Hl = max(exp(hist) - 1.0, 0.0);
+        if (gv >= 10.0)
+        {   // range modes: compare against the 3x3 motion-compensated history range (log space). A converged history has a tight
+            // range, so coarse-level noise / bleed falls outside it; a young, noisy or streaky history has a wide range and keeps
+            // the coarse levels. [10,20): gate (onset at the range, full at +t). [20,30): clamp the coarse candidates into range +- t.
+            float3 hmn = hv[12], hmx = hv[12];
+            [unroll] for (int b = -1; b <= 1; ++b) [unroll] for (int a = -1; a <= 1; ++a) { hmn = min(hmn, hv[(b + 2) * 5 + a + 2]); hmx = max(hmx, hv[(b + 2) * 5 + a + 2]); }
+            const bool clampMode = gv >= 20.0;
+            const float t = max(gv - (clampMode ? 20.0 : 10.0), 1e-3);
+            [unroll] for (int l = 3; l < 5; ++l)
+            {
+                const float3 s = log(1.0 + max(lev[l], 0.0));
+                if (clampMode) cgClamp[l - 3] = lerp(s, clamp(s, hmn - t, hmx + t), ageW);
+                else { const float3 o = max(max(s - hmx, hmn - s), 0.0); cl[11 + l] -= ageW * 8.0 * saturate(max(o.x, max(o.y, o.z)) / t); }
+            }
+            cgOn = clampMode;
+        }
+        else
+        {
+        const float tau = abs(gv), e = 0.02;
+        const bool histOnly = gv < 0.0;   // negative t: gate on the history deviation alone
+        [unroll] for (int l = 3; l < 5; ++l)
+        {
+            const float3 dh = abs(log((lev[l] + e) / (Hl + e))), d2 = abs(log((lev[l] + e) / (max(lev[2], 0.0) + e)));
+            const float mh = max(dh.x, max(dh.y, dh.z));
+            const float dv = histOnly ? mh : min(mh, max(d2.x, max(d2.y, d2.z)));
+            cl[11 + l] -= 8.0 * saturate((dv - tau) / tau);
+        }
+        }
+    }
+    if (pc.act != 0 && hvd)
+    {   // --cgateh: on top of the range clamp, take the weight off a coarse candidate that still sits far from the history
+        const float th = asfloat(pc.act);
+        [unroll] for (int l = 3; l < 5; ++l)
+        {
+            const float3 s = cgOn ? cgClamp[l - 3] : log(1.0 + max(lev[l], 0.0));
+            const float3 dh = abs(s - hist);
+            cl[11 + l] -= ageW * 8.0 * saturate((max(dh.x, max(dh.y, dh.z)) - th) / th);
+        }
+    }
     if ((pc.p27 & 536870912) != 0) cl[14] -= 1e4;  // dbg13 diagnostic: drop coarse level 3
     if ((pc.p27 & 1073741824) != 0) { cl[14] -= 1e4; cl[15] -= 1e4; }  // dbg14 diagnostic: drop coarse levels 3+4
+    {   // --drop: diagnostic candidate ablation (p26 bits 8..14)
+        const uint dp = pc.p26 >> 8;
+        if (dp & 1) [unroll] for (int k = 2; k < 11; ++k) cl[k] -= 1e4;
+        if (dp & 2) { cl[11] -= 1e4; cl[12] -= 1e4; }
+        if (dp & 4) cl[13] -= 1e4;
+        if (dp & 8) cl[1] -= 1e4;
+        if (dp & 16) { cl[16] -= 1e4; cl[17] -= 1e4; }
+        if (dp & 32) cl[18] -= 1e4;
+        if (dp & 64) { cl[14] -= 1e4; cl[15] -= 1e4; }
+    }
     float M = cl[0]; [unroll] for (int k = 1; k < 19; ++k) M = max(M, cl[k]);
     float3 y = 0; float ws = 0;
     const float3 estIrr = max(float3(n7.w, n8.x, n8.y), 0);
@@ -754,8 +928,22 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
     if (p0syn) src[1] = clamp(src[1], mB - P0K, mB + P0K);
     if (p0est) src[16] = clamp(src[16], mB - P0K, mB + P0K);
     if (p0raw) [unroll] for (int k = 2; k < 11; ++k) src[k] = clamp(src[k], mB - P0KR, mB + P0KR);
-    [unroll] for (int k = 0; k < 19; ++k) { const float w = exp(cl[k] - M); y += w * src[k]; ws += w; }
+    if (cgOn) { src[14] = cgClamp[0]; src[15] = cgClamp[1]; }
+    if (pc.up != 0)
+    {   // --neut diagnostic: the chosen candidate groups carry the history value (same weights, no new information)
+        const uint nm = pc.up;
+        if (nm & 1) { src[14] = hist; src[15] = hist; }
+        if (nm & 2) { src[11] = hist; src[12] = hist; src[13] = hist; }
+        if (nm & 4) src[1] = hist;
+        if (nm & 8) [unroll] for (int k = 2; k < 11; ++k) src[k] = hist;
+        if (nm & 16) { src[16] = hist; src[17] = hist; }
+        if (nm & 32) src[18] = hist;
+    }
+    float wk[19]; ws = 0;
+    [unroll] for (int k = 0; k < 19; ++k) { wk[k] = exp(cl[k] - M); ws += wk[k]; }
+    [unroll] for (int k = 0; k < 19; ++k) y += wk[k] * src[k];
     y /= ws;
+    ws = 0; [unroll] for (int k = 0; k < 19; ++k) ws += exp(cl[k] - M);  // debug views below report the network's own shares
     const float pw18 = exp(cl[18] - M) / ws;  // v20: share of the median-of-history candidate at this pixel (--dbg 6)
 
     gPool[pc.offHist + i] = float4(y, pmv);  // v22: .w = persistence of the history anomaly
@@ -777,10 +965,69 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
         float3 sv = src[0]; [unroll] for (int kd2 = 1; kd2 < 19; ++kd2) if (cl[kd2] >= bb - 0.01) sv = src[kd2];
         oOut[tid.xy] = float4(max(exp(sv) - 1.0, 0), 1);
     }
-    // v30 debug: mixture weight shares, to see which candidate owns a pixel (--dbg 10 / 11)
+    // v30 debug: mixture weight shares, to see which candidate owns a pixel (--dbg 10 / 11 / 15)
+    else if ((pc.p27 & 201326592) == 201326592) oOut[tid.xy] = float4(exp(cl[11] - M) / ws + exp(cl[12] - M) / ws, exp(cl[16] - M) / ws + exp(cl[17] - M) / ws, pw18, 1);  // dbg15: shares of level 0+1 / n7+est / median
     else if ((pc.p27 & 67108864) != 0) oOut[tid.xy] = float4(exp(cl[13] - M) / ws, exp(cl[14] - M) / ws, exp(cl[15] - M) / ws, 1);  // shares of level 2 / 3 / 4
     else if ((pc.p27 & 134217728) != 0) { float sr = 0; [unroll] for (int kr = 2; kr < 11; ++kr) sr += exp(cl[kr] - M) / ws; oOut[tid.xy] = float4(exp(cl[0] - M) / ws, exp(cl[1] - M) / ws, sr, 1); }  // shares of hist / cur / 9 raw
     else if ((pc.p27 & 268435456) != 0) { const float3 t3 = saturate(lev[3]); const float3 t4 = saturate(lev[4]); oOut[tid.xy] = float4(t3.x, t4.x, saturate(lev[0]).x, 1); }  // dbg12: radiance of level 3 / 4 / 0 (demodulated)
+    const uint shw = (pc.p26 >> 16) & 15;  // --dshow n: display candidate value (state updates normally): 1..5 level n-1, 6 raw9 centre, 7 est, 8 est irr*alb, 9-13 affinity, 14 motion input
+    if (shw >= 1 && shw <= 5) oOut[tid.xy] = float4(lev[shw - 1], 1);
+    else if (shw == 6) oOut[tid.xy] = float4(rw9[4], 1);
+    else if (shw == 7) oOut[tid.xy] = float4(max(exp(src[16]) - 1.0, 0), 1);
+    else if (shw == 8) oOut[tid.xy] = float4(max(exp(src[17]) - 1.0, 0), 1);
+    else if (shw == 14) { const float mvmIn = gPool[pc.offX + 5 * P + i].z; oOut[tid.xy] = float4(mvmIn, mvmIn, mvmIn, 1); }  // network motion-magnitude input
+    else if (shw == 15) oOut[tid.xy] = float4(ageW, hvd ? 1.0 : 0.0, dfillV ? 1.0 : max(staleV, specV), 1);  // --cage: weight / history valid / --cstale, --cspec release or --dhist 4 fill
+    else if (shw >= 9 && shw <= 13 && pc.offA != 0)
+    {   // 9/10/11: centre-tap share of affinity level 2/1/0, 12: level-2 bw/(1+bw), 13: level-2 cw/(1+cw)
+        const float HB[5] = { 1.0 / 16.0, 0.25, 0.375, 0.25, 1.0 / 16.0 };
+        const uint ri = s.y * rw + s.x, lv = shw == 9 ? 2u : (shw == 10 ? 1u : (shw == 11 ? 0u : 2u));
+        const float4 f0 = gPool[pc.offA + ri], f1 = gPool[pc.offA + AR + ri];
+        const float4 a2 = gPool[pc.offA + 2 * AR + ri], a3 = gPool[pc.offA + 3 * AR + ri], a4 = gPool[pc.offA + 4 * AR + ri];
+        const float ar[10] = { a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w, a4.x, a4.y };
+        const float bw = ar[lv] > 20.0 ? ar[lv] : log(1.0 + exp(ar[lv])), cw = exp(clamp(ar[5 + lv], -6.0, 6.0));
+        float den = 0, wc = 0; const int d = 1 << lv;
+        for (int j = 0; j < 5; ++j) for (int k = 0; k < 5; ++k)
+        {
+            const int2 q = clamp(s + int2(k - 2, j - 2) * d, int2(0, 0), smax); const uint qi = q.y * rw + q.x;
+            const float4 g0 = gPool[pc.offA + qi] - f0, g1 = gPool[pc.offA + AR + qi] - f1;
+            float w = HB[k] * HB[j] * exp(-bw * (dot(g0, g0) + dot(g1, g1)));
+            if (j == 2 && k == 2) { w *= cw; wc = w; }
+            den += w;
+        }
+        const float v = shw <= 11 ? wc / den : (shw == 12 ? bw / (1.0 + bw) : cw / (1.0 + cw));
+        oOut[tid.xy] = float4(v, v, v, 1);
+    }
+}
+
+// Temporal accumulation of the coarse affinity levels 3 / 4 (render res, albedo-demodulated). They are wide single-frame blurs of the
+// 1 spp input, so their low-frequency noise is redrawn every frame. Static, the network gives them ~2% of the mixture; under camera
+// motion ~15-20%, and that fresh blotch noise is what crawls over flat walls while moving. Accumulating them along the motion
+// vectors (same-surface pixels only: X plane 4 validity written by the render-res DnPrep) keeps the network's own weights but feeds
+// it a stable coarse estimate. Raising the history weight instead drags frozen noise into streaks along the motion.
+// offX = render-res X, offA = level planes (levels 3 / 4 rewritten in place), offB = previous accumulation (2 planes),
+// offOut = new accumulation, p25 = blend weight of the current frame.
+[numthreads(8, 8, 1)]
+void DnCoarseTA(uint3 tid : SV_DispatchThreadID)
+{
+    const uint rw = pc.renderW, rh = pc.renderH;
+    if (tid.x >= rw || tid.y >= rh) return;
+    const uint AR = rw * rh, i = tid.y * rw + tid.x;
+    const float4 v4 = gPool[pc.offX + 4 * AR + i];
+    const float valid = pc.reset != 0 ? 0.0 : saturate(v4.y * (1.0 - v4.z) * (1.0 - v4.w));
+    const float a = 1.0 - (1.0 - asfloat(pc.p25)) * valid;
+    const float2 q = float2(tid.xy) + gMotion.Load(int3(tid.xy, 0)).xy;  // previous-frame pixel coordinates (render px)
+    const float2 q0 = floor(q), fr = q - q0;
+    const int2 smax = int2(rw - 1, rh - 1), c0 = clamp(int2(q0), int2(0, 0), smax), c1 = clamp(int2(q0) + 1, int2(0, 0), smax);
+    [unroll] for (uint l = 0; l < 2; ++l)
+    {
+        const uint pb = pc.offB + l * AR;
+        const float3 prev = lerp(lerp(gPool[pb + c0.y * rw + c0.x].xyz, gPool[pb + c0.y * rw + c1.x].xyz, fr.x),
+                                 lerp(gPool[pb + c1.y * rw + c0.x].xyz, gPool[pb + c1.y * rw + c1.x].xyz, fr.x), fr.y);
+        float4 c = gPool[pc.offA + (3 + l) * AR + i];
+        c.xyz = lerp(prev, c.xyz, a);
+        gPool[pc.offOut + l * AR + i] = c;
+        gPool[pc.offA + (3 + l) * AR + i] = c;
+    }
 }
 
 // v6 afk: one level of the learned-affinity a-trous filter at render res (mirrors af_filter in train/denoiser.py). 5x5 B3-spline taps

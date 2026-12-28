@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <tuple>
 #include <unordered_map>
 #include <functional>
 #include <filesystem>
@@ -462,14 +463,85 @@ static void Finalize(SceneData& s) {
     std::vector<uint32_t> ni, nm; ni.reserve((op.size() + ms.size()) * 3);
     for (auto* L : { &op, &ms }) for (uint32_t t : *L) { ni.push_back(s.i[3 * t]); ni.push_back(s.i[3 * t + 1]); ni.push_back(s.i[3 * t + 2]); nm.push_back(s.tm[t]); }
     s.i.swap(ni); s.tm.swap(nm); s.nOpaque = (uint32_t)op.size();
-    BuildLights(s);
     Bounds(s, 0, s.bmin, s.bmax);
+    BuildLights(s);
     printf("Scene '%s': %zu verts, %zu tris (%zu alpha-tested), %zu materials, %zu textures, %zu emissive tris, env %s, bounds (%.1f %.1f %.1f)-(%.1f %.1f %.1f)\n",
         s.name.c_str(), s.v.size(), s.tm.size(), ms.size(), s.mats.size(), s.tex.size(), s.lights.size(), s.env.w ? fs::path(s.env.path).filename().string().c_str() : "none",
         s.bmin.x, s.bmin.y, s.bmin.z, s.bmax.x, s.bmax.y, s.bmax.z);
 }
 // triInfo (material, light-selection pdf per unit area) and the emissive-triangle CDF for the current triangle list (re-run after
 // dynamic geometry is appended: anim.h)
+// Mirror PSR guides (pt.hlsl IsMirror) are only meaningful on large planar mirrors: a virtual image seen in a few-pixel-wide flat
+// facet of a tap or a chrome bar changes abruptly from facet to facet and pops under motion. Flag (bit 31 of the triInfo material
+// entry) the flat-shaded, smooth, opaque metal triangles whose connected coplanar same-material patch covers at least
+// (kMirrorMinFrac * scene extent)^2; roughness from a texture is left to the per-pixel test.
+static const float kMirrorMinFrac = 0.05f;
+static void MarkMirrors(SceneData& s, bool verbose) {
+    const size_t nt = s.tm.size();
+    const float ext = std::max({ s.bmax.x - s.bmin.x, s.bmax.y - s.bmin.y, s.bmax.z - s.bmin.z, 1e-3f });
+    std::map<std::tuple<uint32_t, int, int, int, long long>, std::pair<double, std::vector<uint32_t>>> groups;
+    for (size_t t = 0; t < nt; ++t) {
+        const Mat& m = s.mats[s.tm[t]];
+        if (!(m.metal >= 0.9f && (m.texMR >= 0 || m.rough * m.rough <= 0.012f) && m.transmission < 0.5f && m.coat < 0.5f && m.texNrm < 0)) continue;
+        const Vertex* v[3] = { &s.v[s.i[3 * t]], &s.v[s.i[3 * t + 1]], &s.v[s.i[3 * t + 2]] };
+        const float e1[3] = { v[1]->p[0] - v[0]->p[0], v[1]->p[1] - v[0]->p[1], v[1]->p[2] - v[0]->p[2] };
+        const float e2[3] = { v[2]->p[0] - v[0]->p[0], v[2]->p[1] - v[0]->p[1], v[2]->p[2] - v[0]->p[2] };
+        float n[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
+        const float a2 = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (a2 <= 1e-20f) continue;
+        for (float& c : n) c /= a2;
+        bool flat = true;
+        for (int k = 0; k < 3 && flat; ++k) {
+            const float* vn = v[k]->n; const float l = sqrtf(vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2]);
+            if (l > 1e-6f) flat = fabsf((vn[0] * n[0] + vn[1] * n[1] + vn[2] * n[2]) / l) > 0.9995f;
+        }
+        if (!flat) continue;
+        const int big = fabsf(n[0]) >= fabsf(n[1]) && fabsf(n[0]) >= fabsf(n[2]) ? 0 : (fabsf(n[1]) >= fabsf(n[2]) ? 1 : 2);
+        if (n[big] < 0) for (float& c : n) c = -c;  // both windings of one plane share a group
+        const float d = n[0] * v[0]->p[0] + n[1] * v[0]->p[1] + n[2] * v[0]->p[2];
+        auto& g = groups[{ s.tm[t], (int)lroundf(n[0] * 100), (int)lroundf(n[1] * 100), (int)lroundf(n[2] * 100), llroundf(d / (ext * 2e-3f)) }];
+        g.first += 0.5 * a2; g.second.push_back((uint32_t)t);
+    }
+    const double minA = (double)kMirrorMinFrac * ext * kMirrorMinFrac * ext;
+    size_t nm = 0, ng = 0;
+    for (auto& [key, g] : groups) {
+        if (g.first < minA) continue;
+        // connected components (shared vertex positions) of the coplanar group
+        std::unordered_map<uint64_t, uint32_t> vid; std::vector<uint32_t> par;
+        auto find = [&](uint32_t x) { while (par[x] != x) x = par[x] = par[par[x]]; return x; };
+        const float q = ext * 1e-5f;
+        std::vector<uint32_t> tv(g.second.size() * 3);
+        for (size_t j = 0; j < g.second.size(); ++j)
+            for (int k = 0; k < 3; ++k) {
+                const float* p = s.v[s.i[3 * g.second[j] + k]].p;
+                const uint64_t h = ((uint64_t)(uint32_t)lroundf(p[0] / q) * 73856093ull) ^ ((uint64_t)(uint32_t)lroundf(p[1] / q) * 19349663ull) ^ ((uint64_t)(uint32_t)lroundf(p[2] / q) * 83492791ull);
+                auto [it, ins] = vid.emplace(h, (uint32_t)par.size()); if (ins) par.push_back((uint32_t)par.size());
+                tv[3 * j + k] = it->second;
+            }
+        for (size_t j = 0; j < g.second.size(); ++j) { uint32_t a = find(tv[3 * j]); par[find(tv[3 * j + 1])] = a; par[find(tv[3 * j + 2])] = a; }
+        struct Comp { double area = 0; float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f }; std::vector<uint32_t> tris; };
+        std::unordered_map<uint32_t, Comp> comps;
+        for (size_t j = 0; j < g.second.size(); ++j) {
+            Comp& c = comps[find(tv[3 * j])]; const uint32_t t = g.second[j]; c.tris.push_back(t);
+            const float* p[3] = { s.v[s.i[3 * t]].p, s.v[s.i[3 * t + 1]].p, s.v[s.i[3 * t + 2]].p };
+            XMVECTOR p0 = XMLoadFloat3((XMFLOAT3*)p[0]), p1 = XMLoadFloat3((XMFLOAT3*)p[1]), p2 = XMLoadFloat3((XMFLOAT3*)p[2]);
+            c.area += 0.5 * XMVectorGetX(XMVector3Length(XMVector3Cross(p1 - p0, p2 - p0)));
+            for (int k = 0; k < 3; ++k) for (int a = 0; a < 3; ++a) { c.lo[a] = std::min(c.lo[a], p[k][a]); c.hi[a] = std::max(c.hi[a], p[k][a]); }
+        }
+        for (auto& [r, c] : comps) {
+            if (verbose && c.area >= 0.1 * minA) {
+                float d[3] = { c.hi[0] - c.lo[0], c.hi[1] - c.lo[1], c.hi[2] - c.lo[2] }; std::sort(d, d + 3);
+                printf("  planar metal comp: mat %u (rough %.3g%s), %zu tris, area %.4g (%.3g x thr), dims %.3g x %.3g, centre (%.2f %.2f %.2f)%s\n", std::get<0>(key),
+                    s.mats[std::get<0>(key)].rough, s.mats[std::get<0>(key)].texMR >= 0 ? " x tex" : "", c.tris.size(), c.area, c.area / minA,
+                    d[2], d[1], 0.5f * (c.lo[0] + c.hi[0]), 0.5f * (c.lo[1] + c.hi[1]), 0.5f * (c.lo[2] + c.hi[2]), c.area >= minA ? " -> mirror" : "");
+            }
+            if (c.area < minA) continue;
+            ++ng; nm += c.tris.size();
+            for (uint32_t t : c.tris) s.triInfo[2 * t] |= 0x80000000u;
+        }
+    }
+    if (verbose) printf("  PSR mirrors: %zu planar components, %zu triangles\n", ng, nm);
+}
 static void BuildLights(SceneData& s, bool verbose) {
     const size_t nt = s.tm.size();
     s.triInfo.assign(nt * 2, 0); s.lights.clear();
@@ -504,6 +576,7 @@ static void BuildLights(SceneData& s, bool verbose) {
         float pdfA = (float)(pw[k] / tot / area[k]); memcpy(&s.triInfo[2 * s.lights[k].tri + 1], &pdfA, 4);
     }
     if (!s.lights.empty()) s.lights.back().cdf = 1.0f;
+    MarkMirrors(s, verbose);
     if (verbose) {
         std::map<uint32_t, size_t> cnt; for (auto& L : s.lights) cnt[s.tm[L.tri]]++; int shown = 0;
         for (auto& [mi, c] : cnt) { if (shown++ >= 6) break; const Mat& m = s.mats[mi]; printf("  emissive mat %u: %zu tris, Ke (%.3g %.3g %.3g) texEmis %d\n", mi, c, m.emis[0], m.emis[1], m.emis[2], m.texEmis); }

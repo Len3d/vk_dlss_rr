@@ -80,9 +80,16 @@ static std::vector<int> g_pressed;
 static bool g_quit;
 static bool g_liveCam = false;
 static float g_clampMax = 60.f, g_refClamp = 60.f, g_tfsrClamp = 16.f; static uint32_t g_spp = 1; static bool g_dither = true;
-static std::string g_tfsrModel = "denoiser_tfsr_v10.bin"; // transformer-SR weight file picked by --denoiser (tfsr / tfsr10); v10 is the default
+static std::string g_tfsrModel = "denoiser_tfsr_v30.bin"; // transformer-SR weight file picked by --denoiser (tfsr / tfsr10 / tfsr30); v30 is the default
 static float g_forceFrameMs = 0;
 static float g_fixedDt = 0;        // --fixed-dt <sec>: force the per-frame animation step (deterministic headless captures)
+static bool g_mirrorPsr = true, g_psrPlanar = true;    // --psr-any: PSR on all smooth metal (default: only large planar mirrors, scene.h MarkMirrors); guide buffers of smooth metal mirrors describe the reflected surface (--no-mirror-psr: the mirror plane itself)
+static float g_camVel[4] = {}; static bool g_camVelOn = false;  // --cam-vel right,up,fwd,yaw: scripted camera motion (walk-speed units, rad/s)
+static float g_pose[5] = {}; static bool g_poseOn = false;      // --pose x,y,z,yaw,pitch: start camera
+static float g_camOsc[2] = {}; static bool g_camOscOn = false;  // --cam-osc amp,hz: scripted back-and-forth yaw (yaw = yaw0 + amp*sin(2*pi*hz*t))
+static float g_camJump[3] = {}; static bool g_camJumpOn = false; // --cam-jump dyaw,dpitch,period: mouse-flick test, a one-frame jump every period frames (alternating sign)
+static std::string g_seqDir;                                     // --seq <dir>: save every frame of a --frames capture
+static bool g_seqAux = false;                                    // --seq-aux: also save aux_%04d.bin (render-res depth, motion vectors, expected previous depth)
 static float g_testPathScale = 1.0f; // fraction of the fly-through path covered; <1 gives realistic sub-pixel-to-few-pixel per-frame motion
 static int g_denoiser = 5;          // 0 = conv U-Net, 1 = DLSS-RR, 2 = none (bilinear), 3 = transformer, 4 = SVGF + FSR1, 5 = transformer-SR (default)
 static float g_scaleOverride = 0;   // >0: custom-denoiser upscale factor override
@@ -96,6 +103,19 @@ static bool g_int8 = true;         // int8 tensor-core convs for the layers wher
 static bool g_mma = true;          // fp16 tensor-core (VK_KHR_cooperative_matrix) denoiser kernels; --fp32 selects the original fp32 kernels
 static bool g_svTaa = true;        // SVGF + FSR1 only: jittered rendering + display-res temporal anti-aliasing (key Y, --no-svgf-taa)
 static uint32_t g_dnFix = 0; static uint32_t g_srob = 0; static uint32_t g_hmed = 0;   // v18 A: robust raw candidates, 1 = 3x3 median, 2 = 3x3 trim-mean       // learned denoisers: bit0 = 4-tap same-surface history fetch, bit1 = speed-adaptive history clip (key G)
+static uint32_t g_drop = 0;  // diagnostic candidate ablation for DnFinalSR10 (--drop): 1 raw9, 2 levels 0+1, 4 level 2, 8 current, 16 est, 32 median, 64 levels 3+4
+static uint32_t g_abl = 0;   // diagnostic (--abl): 1 = no recurrent features, 2 = no temporal attention keys
+static float g_mvDecay = 0.85f;  // --mv-decay d (0 = off): motion-magnitude input decays by d per frame after camera motion instead of dropping to 0
+static float g_hBias = 0.0f;     // --hbias b: history-candidate logit bias under motion (DnFinalSR10)
+static float g_cBias = 0.0f;     // --cbias b: coarse-level (3, 4) candidate logit penalty under motion (DnFinalSR10)
+static float g_cta = 0.0f;       // --cta a: temporal accumulation of the coarse affinity levels 3 / 4, current-frame weight a (0 / 1 = off)
+static uint32_t g_neut = 0;      // --neut m (diagnostic): candidate groups that carry the history value: 1 lv3+4, 2 lv0-2, 4 cur, 8 raw9, 16 est, 32 median
+static float g_cAge = 16.0f;     // --cage N: phase the coarse clamp / gate in over the history age N/4 .. N frames (0 = no age test)
+static float g_cGate = 20.001f;  // --cgate t: coarse-level (3 / 4) stabilizer; default 20 + t = clamp into the 3x3 history range +- t (0 = off; see DnFinalSR10)
+static int g_dHist = 0;          // --dhist 0-3: drop the history candidates on disoccluded pixels (1 always, 2/3 only where history contradicts level 2 by >0.1/0.2); +4: fill from the nearest same-surface previous pixel instead (transformer-SR ghosting fix)
+static float g_cStale = 0.0f;    // --cstale T: release the coarse clamp / gate where the history persistently lags the current frame (log gap > T)
+static float g_cSpec = 4.5f;     // --cspec K.b: release the coarse clamp / gate on glossy surfaces under camera motion (specular fraction x K, partial b; 0 = off)
+static float g_cGateH = 0.10f;   // --cgateh t: additional coarse-level gate on the plain history deviation (log ratio > t), 0 = off
 static uint32_t g_afA = 0;         // v15 specular-softness dial: 0 = off, 8 = alpha 0.7, 16 = alpha 0.4 (level-0 centre boost)
 static bool g_dumpFast = false;     // dump mode: fast mouse-look-like trajectories at 30 FPS
 static bool g_dumpSlow = false;     // dump mode: long, slow walks / orbits (classes 1-2)
@@ -179,9 +199,12 @@ public:
     uint32_t dnTWOff[8] = {}, dnTBOff[8] = {}, dnTBlk[4] = {}, dnOffTk = 0, dnOffQKV = 0, dnOffAtt = 0, dnOffTT[5] = {}, dnOffFeat = 0, dnOffKV[2][4] = {}, dnOffTG[2] = {};
     // transformer-SR (v4): render-resolution network with a learned upsampling KPN head (dn.hlsl DnFinalSR)
     VkPipeline psoDnFinalSR = VK_NULL_HANDLE, psoDnAfLevel = VK_NULL_HANDLE, psoDnFinalSR10 = VK_NULL_HANDLE;
-    VkPipeline psoDnAfNz = VK_NULL_HANDLE, psoDnAfDown = VK_NULL_HANDLE, psoDnAfLevelC = VK_NULL_HANDLE, psoDnAfUp = VK_NULL_HANDLE; Buf dnWS; bool dnSROk = false, useTfSR = false;
+    VkPipeline psoDnAfNz = VK_NULL_HANDLE, psoDnAfDown = VK_NULL_HANDLE, psoDnAfLevelC = VK_NULL_HANDLE, psoDnAfUp = VK_NULL_HANDLE, psoDnCoarseTA = VK_NULL_HANDLE; Buf dnWS; bool dnSROk = false, useTfSR = false;
+    uint32_t srCH[2] = {}, srCHp = 0; bool srCHv = false;  // coarse-level (3 / 4) temporal accumulation, render res, 2 planes each, ping-pong (DnCoarseTA)
+    uint32_t srCS[2] = {}, srCSp = 0; bool srCSv = false;  // smoothed coarse-level mixture share, display res, ping-pong (DnFinalSR10 --wta)
     uint32_t srNL = 12; uint32_t dnSWOff[14] = {}, dnSBOff[14] = {}, dnSHOff[14] = {}, dnSBlk[4] = {}, dnSBlkH[4] = {};
     uint32_t srXR = 0, srTA = 0, srE0 = 0, srD1 = 0, srT0 = 0, srG4 = 0, srG = 0, srU1 = 0, srU0 = 0, srZ = 0, srZ2 = 0;
+    uint32_t srPmW = 0;  // history-anomaly persistence, motion-compensated by DnPrep for DnFinalSR10 (display res, .x)
     bool srAfk = false, srAA = false, srV11 = false, srTrim = false; uint32_t srAH = 0, srAF = 0, srLv = 0; // v6 affinity levels / v10 learned 5x5 resampling kernel
     uint32_t srAfB = 0, srC2 = 0, srC4 = 0; bool srTP = false; float srTPb = 0, srTPt = 0; // v11: affinity-head input B (X planes 1-4 + noisy radiance), 1/2- and 1/4-res pyramid buffers
     Buf dnPool, dnW; bool dnWeightsOk = false; bool useCustom = false, noDn = false;
@@ -221,6 +244,7 @@ public:
     struct RB { Buf buf; UINT w = 0, h = 0, bpp = 0, pitch = 0; };
     struct Dbg { XMFLOAT4X4 vp, prevVp; XMFLOAT3 cam, fwd, right, up, prevCam, prevFwd; float jx, jy, tanH, aspect; } dbg = {};
     XMFLOAT3 prevCamPos = {}, prevCamFwd = {};
+    float camMotPx = 0, prevCamMotPx = 0, mvFloor = 0;
     bool captureAux = false; float frameMs = 16.6f; bool havePrevT = false; std::chrono::steady_clock::time_point lastRenderT;
     RB rbDif, rbNrm, rbDepth, rbMv, rbCol, rbSpec, rbExpZ, rbDn;
     XMFLOAT4X4 prevVP;
@@ -579,6 +603,7 @@ public:
             mkd("DnPrep.spv", "DnPrep", psoDnPrep); mkd("DnConv.spv", "DnConv", psoDnConv); mkd("DnFinal.spv", "DnFinal", psoDnFinal); mkd("DnFinalSR.spv", "DnFinalSR", psoDnFinalSR);
             mkd("DnFinalSR10.spv", "DnFinalSR10", psoDnFinalSR10); mkd("DnAfLevel.spv", "DnAfLevel", psoDnAfLevel);
             mkd("DnAfNz.spv", "DnAfNz", psoDnAfNz); mkd("DnAfDown.spv", "DnAfDown", psoDnAfDown); mkd("DnAfLevelC.spv", "DnAfLevelC", psoDnAfLevelC); mkd("DnAfUp.spv", "DnAfUp", psoDnAfUp);
+            mkd("DnCoarseTA.spv", "DnCoarseTA", psoDnCoarseTA);
             mkd("DnTfQKV.spv", "DnTfQKV", psoTfQKV); mkd("DnTfAttn.spv", "DnTfAttn", psoTfAttn); mkd("DnTfMLP.spv", "DnTfMLP", psoTfMLP);
             if (mmaOk) {
                 auto mkm = [&](const char* file, VkPipeline& pso, uint32_t nt) {
@@ -1193,8 +1218,9 @@ public:
             for (int pp = 0; pp < 2; ++pp) dnOffTG[pp] = take(AR2);
             srU1 = act(32, AR1); srU0 = act(16, AR); srZ = act(srNL == 12 ? 32 : 16, A0); srZ2 = srNL == 12 ? act(32, A0) : 0;
             if (srAfk) { srAH = act(32, AR); srAF = take(5 * AR); srLv = take(5 * AR); }  // affinity hidden / head output (fp32 planar), 5 filter levels
-            if (srV11) { srAfB = take(5 * AR); srC2 = take(5 * AR1); srC4 = take(5 * AR2); }  // fp32 planar
+            if (srV11) { srAfB = take(5 * AR); srC2 = take(5 * AR1); srC4 = take(5 * AR2); srCH[0] = take(2 * AR); srCH[1] = take(2 * AR); srCS[0] = take(A0); srCS[1] = take(A0); }  // fp32 planar
             dnOffOut = take((srAA ? 16 : srAfk ? 7 : 6) * A0); dnOffHist = take(A0); dnOffGuide = take(A0); dnOffFeat = take(2 * A0);
+            srPmW = take(A0);
             dnPool = MakeBuffer((VkDeviceSize)o * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
             BeginCmd(); vkCmdFillBuffer(cmd, dnPool.b, 0, VK_WHOLE_SIZE, 0); EndCmd();
             return;
@@ -1376,11 +1402,13 @@ public:
         auto push = [&](DnPC& p) { vkCmdPushConstants(cmd, dnPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p); };
         DnPC p = {}; float fj[2] = { jx, jy };
         p.v[0] = rw; p.v[1] = rh; p.v[2] = W; p.v[3] = H; memcpy(&p.v[4], fj, 8); p.v[6] = resetHistory ? 1 : 0;
-        p.v[8] = dnOffHist; p.v[9] = dnOffGuide; p.v[10] = dnOffOut; p.v[25] = dnOffFeat; p.v[26] = 1;
+        p.v[8] = dnOffHist; p.v[9] = dnOffGuide; p.v[10] = dnOffOut; p.v[25] = dnOffFeat; p.v[26] = 1 | ((g_abl & 1) ? 256u : 0u) | ((g_dHist & 4) ? 4194304u : 0u);  // bit22: --dhist 4 same-surface history fill
         dnBase = p;
+        if (g_abl & 4) { const float mf = std::min(prevCamMotPx / 8.0f, 1.0f); memcpy(&p.v[24], &mf, 4); }  // --abl 4: previous-frame motion floor for mvm
+        else if (mvFloor > 0.001f) memcpy(&p.v[24], &mvFloor, 4);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, psoDnPrep);
         p.v[7] = srXR; p.v[27] = g_dnFix | 256; push(p); vkCmdDispatch(cmd, (rw + 7) / 8, (rh + 7) / 8, 1);
-        p.v[7] = dnOffX; p.v[27] = g_dnFix; push(p); vkCmdDispatch(cmd, (W + 7) / 8, (H + 7) / 8, 1); Barrier(); TS("dn prep render+display (warp/features)");
+        p.v[7] = dnOffX; p.v[27] = g_dnFix; p.v[17] = srPmW; push(p); vkCmdDispatch(cmd, (W + 7) / 8, (H + 7) / 8, 1); Barrier(); TS("dn prep render+display (warp/features)");
 
         struct L { int l; uint32_t offA, offB, inW, inH, outW, outH, stride, up, act, outOff; };
         auto conv = [&](const L& l) {
@@ -1410,6 +1438,7 @@ public:
         for (int b = 0; b < 4; ++b) {
             DnPC c = {}; memcpy(c.v, p.v, 7 * sizeof(uint32_t));
             c.v[7] = srXR; c.v[11] = dnSBlk[b]; c.v[18] = r2w; c.v[19] = r2h; c.v[21] = shift[b]; c.v[26] = 1;  // p26: tokens / X at render resolution
+            if (g_abl & 2) c.v[6] = 1;  // --abl 2 diagnostic: no temporal attention keys
             c.v[8] = dnOffKV[dnPar][b]; c.v[9] = dnOffKV[dnPar ^ 1][b];
             c.v[12] = dnOffTG[dnPar]; c.v[13] = dnOffTG[dnPar ^ 1];
             c.v[16] = dnOffTk; c.v[10] = dnOffQKV;
@@ -1461,10 +1490,22 @@ public:
                     c.v[16] = cb; c.v[12] = cw; c.v[13] = ch; c.v[26] = k ? 4 : 2; c.v[25] = 3 + k; c.v[17] = srLv + (2 + k) * AR; c.v[10] = srLv + (3 + k) * AR;
                     disp(psoDnAfUp, c, rw, rh);
                 }
+                if (g_cta > 0.0f && g_cta < 1.0f) {  // temporal accumulation of levels 3 / 4 along the motion vectors (see DnCoarseTA)
+                    DnPC c = {}; memcpy(c.v, p.v, 7 * sizeof(uint32_t));
+                    c.v[7] = srXR; c.v[16] = srLv; c.v[17] = srCH[srCHp]; c.v[10] = srCH[srCHp ^ 1]; memcpy(&c.v[25], &g_cta, 4);
+                    if (!srCHv) c.v[6] = 1;
+                    disp(psoDnCoarseTA, c, rw, rh); srCHp ^= 1; srCHv = true;
+                } else srCHv = false;
             }
             TS("tf sr affinity filter (5 levels)");
         }
-        p.v[7] = dnOffX; p.v[27] = g_dnFix; p.v[11] = srAfk ? srLv : 0; p.v[26] = 1 | ((g_srob == 1 || g_srob == 3) ? 32u : 0u) | ((g_srob == 2 || g_srob == 4) ? 64u : 0u) | (g_srob >= 3 ? 128u : 0u);
+        p.v[7] = dnOffX; p.v[27] = g_dnFix; p.v[11] = srAfk ? srLv : 0; p.v[16] = srAfk ? srAF : 0; p.v[26] = 1 | ((g_srob == 1 || g_srob == 3) ? 32u : 0u) | ((g_srob == 2 || g_srob == 4) ? 64u : 0u) | (g_srob >= 3 ? 128u : 0u) | (g_drop << 8) | ((uint32_t)(g_dHist & 3) << 20);
+        memcpy(&p.v[20], &g_hBias, 4); memcpy(&p.v[21], &g_cBias, 4); p.v[22] = g_neut;
+        if (srV11) { memcpy(&p.v[13], &g_cGate, 4); memcpy(&p.v[23], &g_cGateH, 4); } else { p.v[13] = 0; p.v[23] = 0; }  // coarse levels 3 / 4 exist only in v11+ models
+        if (srV11 && g_cAge > 0.0f) {  // history-age ping-pong for the coarse clamp / gate (DnFinalSR10 --cage)
+            p.v[14] = srCS[srCSp]; p.v[15] = srCS[srCSp ^ 1]; memcpy(&p.v[18], &g_cAge, 4); memcpy(&p.v[19], &g_cStale, 4); memcpy(&p.v[24], &g_cSpec, 4); p.v[12] = srCSv ? 0 : 1;
+            srCSp ^= 1; srCSv = true;
+        } else { srCSv = false; p.v[15] = 0; }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, srAA ? psoDnFinalSR10 : psoDnFinalSR); push(p); vkCmdDispatch(cmd, (W + 7) / 8, (H + 7) / 8, 1);
     }
 
@@ -1628,6 +1669,16 @@ public:
                 reconf = true; if (mode < 0) mode = 1;
             }
             else if (k == 'G') { g_dnFix = (g_dnFix + 1) & 3; printf("learned-denoiser history fix: 4-tap %s, fast clip %s\n", g_dnFix & 1 ? "on" : "off", g_dnFix & 2 ? "on" : "off"); }
+            else if (k == 'C') {  // A/B the motion-flicker fix: coarse-level (3 / 4) clamp + gate of the v30 transformer-SR denoiser
+                static float sv[3] = { 20.001f, 0.10f, 16.0f };
+                if (g_cGate != 0.0f) { sv[0] = g_cGate; sv[1] = g_cGateH; sv[2] = g_cAge; g_cGate = g_cGateH = 0.0f; }
+                else { g_cGate = sv[0]; g_cGateH = sv[1]; g_cAge = sv[2]; }
+                printf("coarse-level stabilizer (motion flicker fix): %s\n", g_cGate != 0.0f ? "on" : "off");
+            }
+            else if (k == 'R') {  // cycle the glossy-surface release of the coarse stabilizer (anti-smear): partial 0.5 -> full -> off
+                g_cSpec = g_cSpec == 0.0f ? 4.5f : (g_cSpec == 4.5f ? 4.0f : 0.0f);
+                printf("glossy anti-smear release of the stabilizer: %s\n", g_cSpec == 0.0f ? "off" : (g_cSpec == 4.5f ? "partial (0.5)" : "full"));
+            }
             else if (k == 'Y') { g_svTaa = !g_svTaa; resetHistory = true; printf("SVGF + FSR1 temporal anti-aliasing: %s\n", g_svTaa ? "on" : "off"); }
             else if (k == 'P') autoCam = !autoCam;
             else if (k == 'M') { animPaused = !animPaused; printf("animation %s\n", animPaused ? "paused" : "running"); }
@@ -1694,10 +1745,15 @@ public:
         P.envCos = cosf(XMConvertToRadians(g_envRot + AnimEnvRot(anim, animT))); P.envSin = sinf(XMConvertToRadians(g_envRot + AnimEnvRot(anim, animT))); P.envScale = scene.envScale * AnimEnvScale(anim, animT); P.preExposure = preExp;
         P.pEnv = !P.envOn ? 0.0f : P.numLights ? 0.5f : 1.0f;
         P.pixelSpread = 2 * P.tanHalfFov / renderH; P.texBias = log2f((float)renderW / g_dispW); P.skyFallback = scene.cornell ? 1 : 0; P.maskOn = (uint32_t)g_maskOn;
-        P.nDynStart = anim.nDynT ? (uint32_t)stat.tm : 0xFFFFFFFFu; P.dynV0 = (uint32_t)stat.v;
+        P.nDynStart = anim.nDynT ? (uint32_t)stat.tm : 0xFFFFFFFFu; P.dynV0 = (uint32_t)stat.v; P.padM = (g_mirrorPsr ? 1u : 0u) | (g_psrPlanar ? 2u : 0u);
         memcpy(cb.map, &P, sizeof(P));
         dbg.vp = vp; dbg.prevVp = P.prevViewProj; dbg.cam = camPos; dbg.fwd = fwd; XMStoreFloat3(&dbg.right, r); XMStoreFloat3(&dbg.up, u);
         dbg.prevCam = havePrev ? prevCamPos : camPos; dbg.prevFwd = havePrev ? prevCamFwd : fwd; dbg.jx = jx; dbg.jy = jy; dbg.tanH = P.tanHalfFov; dbg.aspect = aspect;
+        {   // camera rotation of this frame in display pixels (and of the previous frame), for the denoiser's motion-history input
+            const float cd = havePrev ? std::clamp(fwd.x * prevCamFwd.x + fwd.y * prevCamFwd.y + fwd.z * prevCamFwd.z, -1.0f, 1.0f) : 1.0f;
+            prevCamMotPx = camMotPx; camMotPx = acosf(cd) * g_dispH / (2 * P.tanHalfFov);
+            mvFloor = g_mvDecay > 0 ? g_mvDecay * std::max(std::min(prevCamMotPx / 8.0f, 1.0f), mvFloor) : 0.0f;
+        }
         prevCamPos = camPos; prevCamFwd = fwd;
 
         uint32_t imgIdx = 0; bool canPresent = false;
@@ -1859,6 +1915,16 @@ public:
         return XMLoadFloat3(&c.cam) + dir * d.depth[(size_t)y * d.rw + x];
     }
     static float Pct(std::vector<float>& v, float p) { if (v.empty()) return 0; size_t k = (size_t)(p * (v.size() - 1)); std::nth_element(v.begin(), v.begin() + k, v.end()); return v[k]; }
+    // --seq-aux: uint32 rw, rh, then float planes [rw*rh]: depth, mv.x, mv.y (render px, history at centre + mv), expected previous-frame linear depth
+    void SaveAux(const std::string& path) {
+        FrameData d; Grab(d); const size_t N = (size_t)d.rw * d.rh; std::vector<float> o(4 * N);
+        for (uint32_t y = 0; y < d.rh; ++y) for (uint32_t x = 0; x < d.rw; ++x) {
+            const size_t i = (size_t)y * d.rw + x; o[i] = d.depth[i]; o[N + i] = d.mv[2 * i]; o[2 * N + i] = d.mv[2 * i + 1];
+            o[3 * N + i] = d.depth[i] > 1e4f ? 1e9f : XMVectorGetX(XMVector3Dot(Unproject(d, x, y) - XMLoadFloat3(&d.cam.prevCam), XMLoadFloat3(&d.cam.prevFwd)));
+        }
+        FILE* f = nullptr; fopen_s(&f, path.c_str(), "wb"); if (!f) return;
+        fwrite(&d.rw, 4, 1, f); fwrite(&d.rh, 4, 1, f); fwrite(o.data(), 4, o.size(), f); fclose(f);
+    }
 
     int RunTest(int total, int hold, const std::string& outDir, bool saveFrames) {
         CreateDirectoryA(outDir.c_str(), nullptr);
@@ -2253,6 +2319,12 @@ public:
     }
     static void WriteHdr(FILE* f, uint32_t frames, uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) { uint32_t h[6] = { 0x53444E44u, frames, rw, rh, dw, dh }; fwrite(h, 4, 6, f); }
     void SetPose(const Pose& q) { camPos = { q.x, q.y, q.z }; yaw = q.yaw; pitch = q.pitch; }
+    void CamVel(float dt) {
+        XMFLOAT3 fwd = { sinf(yaw) * cosf(pitch), sinf(pitch), -cosf(yaw) * cosf(pitch) };
+        XMVECTOR f = XMLoadFloat3(&fwd), up = XMVectorSet(0, 1, 0, 0), r = XMVector3Normalize(XMVector3Cross(f, up));
+        XMStoreFloat3(&camPos, XMLoadFloat3(&camPos) + (r * g_camVel[0] + up * g_camVel[1] + f * g_camVel[2]) * (1.5f * moveScale * dt));
+        yaw += g_camVel[3] * dt;
+    }
 
     int RunDump(const std::string& dir, int seqs, int seed, int frames, std::vector<float> scales, int refSpp) {
         { std::error_code ec; fs::create_directories(dir, ec); if (!fs::is_directory(dir)) { printf("Cannot create dump dir %s\n", dir.c_str()); return 2; } }
@@ -2483,7 +2555,7 @@ int main(int argc, char** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
     bool debug = false, noDlss = false; int frames = -1; std::string shot; bool autoCamStart = false; int startMode = 1;
-    int testLong = 0; bool test = false, testStatic = false, saveFrames = true, showBatch = false; int testFrames = 120, testHold = 24; std::string outDir = "test_out";
+    int testLong = 0; bool test = false, testStatic = false, saveFrames = true, showBatch = false, forceHidden = false; uint32_t frame0 = 0; int testFrames = 120, testHold = 24; std::string outDir = "test_out";
     std::string dumpDir; int dumpSeqs = 8, dumpSeed = 1, dumpFrames = 32, dumpSpp = 32; std::vector<float> dumpScales;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2497,12 +2569,33 @@ int main(int argc, char** argv)
         else if (a == "--test") test = true;
         else if (a == "--test-static") testStatic = true;
         else if (a == "--show") showBatch = true;
+        else if (a == "--hidden") forceHidden = true;  // --frames/--shot captures without a visible window
         else if (a == "--spp" && i + 1 < argc) g_spp = (uint32_t)std::max(1, atoi(argv[++i]));
         else if (a == "--no-dither") g_dither = false;
         else if (a == "--test-long" && i + 1 < argc) testLong = atoi(argv[++i]);
         else if (a == "--test-live") g_liveCam = true;
         else if (a == "--frame-ms" && i + 1 < argc) g_forceFrameMs = (float)atof(argv[++i]);
         else if (a == "--fixed-dt" && i + 1 < argc) g_fixedDt = (float)atof(argv[++i]);
+        else if (a == "--frame0" && i + 1 < argc) frame0 = (uint32_t)atoi(argv[++i]);  // starting frame index (changes the sample RNG stream)
+        else if (a == "--mirror-psr") g_mirrorPsr = true;
+        else if (a == "--no-mirror-psr") g_mirrorPsr = false;
+        else if (a == "--psr-any") g_psrPlanar = false;
+        else if (a == "--cam-vel" && i + 1 < argc) g_camVelOn = sscanf_s(argv[++i], "%f,%f,%f,%f", &g_camVel[0], &g_camVel[1], &g_camVel[2], &g_camVel[3]) >= 3;
+        else if (a == "--cam-osc" && i + 1 < argc) g_camOscOn = sscanf_s(argv[++i], "%f,%f", &g_camOsc[0], &g_camOsc[1]) == 2;
+        else if (a == "--cam-jump" && i + 1 < argc) g_camJumpOn = sscanf_s(argv[++i], "%f,%f,%f", &g_camJump[0], &g_camJump[1], &g_camJump[2]) == 3 && g_camJump[2] >= 1;
+        else if (a == "--pose" && i + 1 < argc) g_poseOn = sscanf_s(argv[++i], "%f,%f,%f,%f,%f", &g_pose[0], &g_pose[1], &g_pose[2], &g_pose[3], &g_pose[4]) == 5;
+        else if (a == "--seq" && i + 1 < argc) g_seqDir = argv[++i];
+        else if (a == "--seq-aux") g_seqAux = true;
+        else if (a == "--hbias" && i + 1 < argc) g_hBias = (float)atof(argv[++i]);
+        else if (a == "--cbias" && i + 1 < argc) g_cBias = (float)atof(argv[++i]);
+        else if (a == "--cta" && i + 1 < argc) g_cta = (float)atof(argv[++i]);
+        else if (a == "--neut" && i + 1 < argc) g_neut = (uint32_t)atoi(argv[++i]);
+        else if (a == "--cage" && i + 1 < argc) g_cAge = (float)atof(argv[++i]);
+        else if (a == "--dhist" && i + 1 < argc) g_dHist = atoi(argv[++i]);
+        else if (a == "--cstale" && i + 1 < argc) g_cStale = (float)atof(argv[++i]);
+        else if (a == "--cspec" && i + 1 < argc) g_cSpec = (float)atof(argv[++i]);
+        else if (a == "--cgate" && i + 1 < argc) g_cGate = (float)atof(argv[++i]);
+        else if (a == "--cgateh" && i + 1 < argc) g_cGateH = (float)atof(argv[++i]);
         else if (a == "--test-path-scale" && i + 1 < argc) g_testPathScale = (float)atof(argv[++i]);
         else if (a == "--jitter-phases" && i + 1 < argc) g_jitterPhases = (uint32_t)atoi(argv[++i]);
         else if (a == "--test-frames" && i + 1 < argc) testFrames = atoi(argv[++i]);
@@ -2510,7 +2603,7 @@ int main(int argc, char** argv)
         else if (a == "--out" && i + 1 < argc) outDir = argv[++i];
         else if (a == "--no-save") saveFrames = false;
         else if (a == "--jitter-sign" && i + 2 < argc) { g_jsx = (float)atof(argv[++i]); g_jsy = (float)atof(argv[++i]); }
-        else if (a == "--denoiser" && i + 1 < argc) { std::string v = argv[++i]; g_denoiser = v == "dlss" ? 1 : v == "none" ? 2 : (v == "transformer" || v == "tf") ? 3 : (v == "tfsr" || v == "tf-sr") ? 5 : v == "svgf" ? 4 : 0; if (v == "tfsr" || v == "tf-sr") g_tfsrModel = "denoiser_tfsr.bin"; if (v == "tfsr10" || v == "tf-sr10") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v10.bin"; } if (v == "tfsr11" || v == "tf-sr11") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v11.bin"; } if (v == "tfsr11b" || v == "tf-sr11b") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v11b.bin"; } if (v == "tfsr11c" || v == "tf-sr11c") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v11c.bin"; } if (v == "tfsr12" || v == "tf-sr12") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v12.bin"; } if (v == "tfsr13" || v == "tf-sr13") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v13.bin"; } if (v == "tfsr15" || v == "tf-sr15") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v15.bin"; } if (v == "tfsr16" || v == "tf-sr16") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v16.bin"; } if (v == "tfsr17" || v == "tf-sr17") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v17.bin"; } }
+        else if (a == "--denoiser" && i + 1 < argc) { std::string v = argv[++i]; g_denoiser = v == "dlss" ? 1 : v == "none" ? 2 : (v == "transformer" || v == "tf") ? 3 : (v == "tfsr" || v == "tf-sr") ? 5 : v == "svgf" ? 4 : 0; if (v == "tfsr" || v == "tf-sr") g_tfsrModel = "denoiser_tfsr.bin"; if (v == "tfsr10" || v == "tf-sr10") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v10.bin"; } if (v == "tfsr11" || v == "tf-sr11") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v11.bin"; } if (v == "tfsr11b" || v == "tf-sr11b") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v11b.bin"; } if (v == "tfsr11c" || v == "tf-sr11c") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v11c.bin"; } if (v == "tfsr12" || v == "tf-sr12") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v12.bin"; } if (v == "tfsr13" || v == "tf-sr13") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v13.bin"; } if (v == "tfsr15" || v == "tf-sr15") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v15.bin"; } if (v == "tfsr16" || v == "tf-sr16") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v16.bin"; } if (v == "tfsr17" || v == "tf-sr17") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v17.bin"; } if (v == "tfsr30" || v == "tf-sr30") { g_denoiser = 5; g_tfsrModel = "denoiser_tfsr_v30.bin"; } }
         else if (a == "--scale" && i + 1 < argc) g_scaleOverride = (float)atof(argv[++i]);
         else if (a == "--dump" && i + 1 < argc) dumpDir = argv[++i];
         else if (a == "--dump-seqs" && i + 1 < argc) dumpSeqs = atoi(argv[++i]);
@@ -2544,8 +2637,12 @@ int main(int argc, char** argv)
         else if (a == "--tcl" && i + 1 < argc) { const uint32_t tl = (uint32_t)atoi(argv[++i]) & 3; g_dnFix = (g_dnFix & ~0xC0u) | (tl == 0 ? 0u : tl == 1 ? 64u : 192u); }  // v15 A: temporal history-variance clamp, k 1.5 / 3.0
         else if (a == "--awa" && i + 1 < argc) { const uint32_t wa = (uint32_t)atoi(argv[++i]) & 3; g_afA = wa == 0 ? 0u : wa == 1 ? 8u : 16u; }  // v15 level-0 centre-boost alpha: 0 off, 1 = 0.7, 2 = 0.4
         else if (a == "--hgate" && i + 1 < argc) { g_dnFix = (g_dnFix & ~4u) | (atoi(argv[++i]) ? 4u : 0u); }  // v19: gated history-median (learned dead-zone ramp) in DnFinalSR10
+        else if (a == "--drop" && i + 1 < argc) g_drop = (g_drop & ~127u) | ((uint32_t)atoi(argv[++i]) & 127);
+        else if (a == "--abl" && i + 1 < argc) g_abl = (uint32_t)atoi(argv[++i]);
+        else if (a == "--mv-decay" && i + 1 < argc) g_mvDecay = (float)atof(argv[++i]);
+        else if (a == "--dshow" && i + 1 < argc) g_drop = (g_drop & 127u) | (((uint32_t)atoi(argv[++i]) & 15) << 8);
 		else if (a == "--hmed" && i + 1 < argc) { g_hmed = (uint32_t)atoi(argv[++i]); g_dnFix = (g_dnFix & ~(16384u | 32768u | 65536u)) | (g_hmed >= 5 ? 32768u : (g_hmed == 2 ? 65536u : (g_hmed ? 16384u : 0u))); }  // v18 B history median
-        else if (a == "--dbg" && i + 1 < argc) { const uint32_t db = (uint32_t)atoi(argv[++i]); g_dnFix = (g_dnFix & ~(131072u | 262144u | 524288u | 1048576u | 2097152u | 4194304u | 8388608u | 16777216u | 33554432u | 67108864u | 134217728u | 268435456u | 536870912u | 1073741824u)) | (db >= 1 && db <= 4 ? (131072u << (db - 1)) : (db == 5 ? 2097152u : (db == 6 ? 4194304u : (db == 7 ? 8388608u : (db == 8 ? 16777216u : (db == 9 ? 33554432u : (db == 10 ? 67108864u : (db == 11 ? 134217728u : (db == 12 ? 268435456u : (db == 13 ? 536870912u : (db == 14 ? 1073741824u : 0u))))))))))); }  // v18 debug candidate dump
+        else if (a == "--dbg" && i + 1 < argc) { const uint32_t db = (uint32_t)atoi(argv[++i]); g_dnFix = (g_dnFix & ~(131072u | 262144u | 524288u | 1048576u | 2097152u | 4194304u | 8388608u | 16777216u | 33554432u | 67108864u | 134217728u | 268435456u | 536870912u | 1073741824u)) | (db >= 1 && db <= 4 ? (131072u << (db - 1)) : (db == 5 ? 2097152u : (db == 6 ? 4194304u : (db == 7 ? 8388608u : (db == 8 ? 16777216u : (db == 9 ? 33554432u : (db == 10 ? 67108864u : (db == 11 ? 134217728u : (db == 12 ? 268435456u : (db == 13 ? 536870912u : (db == 14 ? 1073741824u : (db == 15 ? 201326592u : 0u)))))))))))); }  // v18 debug candidate dump
         else if (a == "--srob" && i + 1 < argc) g_srob = (uint32_t)atoi(argv[++i]) % 5;  // v18 A: 0 off, 1 median, 2 trim-mean
         else if (a == "--sf" && i + 1 < argc) { const uint32_t sf = (uint32_t)atoi(argv[++i]) & 31; g_dnFix = (g_dnFix & ~(512u | 1024u | 2048u | 4096u | 8192u)) | ((sf & 1) ? 512u : 0u) | ((sf & 2) ? 1024u : 0u) | ((sf & 4) ? 2048u : 0u) | ((sf & 8) ? 4096u : 0u) | ((sf & 16) ? 8192u : 0u); }  // v15 isolated-speck filter
         else if (a == "--bench" && i + 1 < argc) g_bench = atoi(argv[++i]);
@@ -2562,12 +2659,12 @@ int main(int argc, char** argv)
         else if (a == "--assets" && i + 1 < argc) g_assets = argv[++i];
     }
     if (g_assets.empty()) { g_assets = ExeDir() + "..\\assets"; }
-    printf("Controls: WASD/QE move (Shift fast), hold RMB to look, P auto-camera, T = cycle denoiser (custom conv / transformer / transformer-SR / DLSS / SVGF+FSR1 / none = bilinear), 0 = off at full res, 1-5 = DLAA/Quality/Balanced/Perf/UltraPerf,\n          +/- exposure, G = cycle learned-denoiser history fix (4-tap/fast clip), Y = SVGF+FSR1 TAA on/off,\n          B bounces, F12 screenshot, Esc quit\n");
+    printf("Controls: WASD/QE move (Shift fast), hold RMB to look, P auto-camera, T = cycle denoiser (custom conv / transformer / transformer-SR / DLSS / SVGF+FSR1 / none = bilinear), 0 = off at full res, 1-5 = DLAA/Quality/Balanced/Perf/UltraPerf,\n          +/- exposure, G = cycle learned-denoiser history fix (4-tap/fast clip), Y = SVGF+FSR1 TAA on/off,\n          C = motion-flicker fix on/off (transformer-SR), R = glossy anti-smear release (partial/full/off), B bounces, F12 screenshot, Esc quit\n");
     try {
         HINSTANCE hi = GetModuleHandle(nullptr);
         WNDCLASSA wc = {}; wc.lpfnWndProc = WndProc; wc.hInstance = hi; wc.lpszClassName = "PTWnd"; wc.hCursor = LoadCursor(nullptr, IDC_ARROW); RegisterClassA(&wc);
         RECT rc = { 0, 0, (LONG)g_dispW, (LONG)g_dispH }; AdjustWindowRect(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-        g_hidden = !showBatch && (test || testStatic || testLong || g_bench || !dumpDir.empty());
+        g_hidden = forceHidden || !showBatch && (test || testStatic || testLong || g_bench || !dumpDir.empty());
         g_hwnd = CreateWindowA("PTWnd",         "Path Tracer", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | (g_hidden ? 0 : WS_VISIBLE), CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, hi, nullptr);
 
         App app; std::string dir = ExeDir();
@@ -2581,7 +2678,7 @@ int main(int argc, char** argv)
         } else if (!noDlss) {
             printf("DLSS-RR skipped: Vulkan ray-query/acceleration-structure support is unavailable.\n");
         }
-        app.captureAux = test || testStatic || !dumpDir.empty();
+        app.captureAux = test || testStatic || !dumpDir.empty() || g_seqAux;
         app.Configure(); app.autoCam = autoCamStart;
         if (g_expArg > 0) app.preExp = g_expArg;
         else if (!app.scene.cornell) {
@@ -2603,17 +2700,32 @@ int main(int argc, char** argv)
         if (test) { int rc = app.RunTest(testFrames, testHold, outDir, saveFrames); app.Shutdown(); return rc; }
 
         auto last = std::chrono::steady_clock::now(), titleT = last; int fcount = 0; int framesRun = 0;
+        app.frameIdx += frame0;
+        if (g_poseOn) app.SetPose({ g_pose[0], g_pose[1], g_pose[2], g_pose[3], g_pose[4] });
+        if (!g_seqDir.empty()) CreateDirectoryA(g_seqDir.c_str(), nullptr);
         MSG msg;
         while (!g_quit) {
             while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessage(&msg); }
             if (g_quit) break;
             auto now = std::chrono::steady_clock::now(); float dt = std::chrono::duration<float>(now - last).count(); last = now;
-            app.HandleKeys(); app.Update(g_fixedDt > 0 ? g_fixedDt : std::min(dt, 0.1f));
+            const float stepDt = g_fixedDt > 0 ? g_fixedDt : std::min(dt, 0.1f);
+            app.HandleKeys(); app.Update(stepDt);
+            if (g_camVelOn && framesRun > 0) app.CamVel(stepDt);
+            if (g_camOscOn) {
+                static float oscYaw0 = app.yaw, oscT = 0;
+                if (framesRun > 0) oscT += stepDt;
+                app.yaw = oscYaw0 + g_camOsc[0] * sinf(6.2831853f * g_camOsc[1] * oscT);
+            }
+            if (g_camJumpOn && framesRun > 0 && framesRun % (int)g_camJump[2] == 0) {
+                const float sg = ((framesRun / (int)g_camJump[2]) & 1) ? 1.0f : -1.0f;
+                app.yaw += sg * g_camJump[0]; app.pitch += sg * g_camJump[1];
+            }
             bool lastFrame = frames > 0 && framesRun + 1 >= frames;
-            app.Render(app.shotRequested || (lastFrame && !shot.empty()));
+            app.Render(app.shotRequested || (lastFrame && !shot.empty()) || !g_seqDir.empty());
             if (app.shotRequested) { app.shotRequested = false; app.SaveShot("screenshot.bmp"); }
+            if (!g_seqDir.empty()) { char n[64]; sprintf_s(n, "\\frame_%04d.bmp", framesRun); app.SaveShot(g_seqDir + n); if (g_seqAux) { sprintf_s(n, "\\aux_%04d.bin", framesRun); app.SaveAux(g_seqDir + n); } }
             ++fcount; ++framesRun;
-            if (lastFrame) { if (!shot.empty()) app.SaveShot(shot); printf("capture: animT=%.4f spp=%u framesRun=%d\n", (double)app.animT, g_spp, framesRun); break; }
+            if (lastFrame) { if (!shot.empty()) app.SaveShot(shot); printf("capture: animT=%.4f spp=%u framesRun=%d\npose: %.6f,%.6f,%.6f,%.6f,%.6f\n", (double)app.animT, g_spp, framesRun, app.camPos.x, app.camPos.y, app.camPos.z, app.yaw, app.pitch); break; }
             double el = std::chrono::duration<double>(now - titleT).count();
             if (el > 0.5) {
                 char t[256]; sprintf_s(t, "PT | %s | %s %ux%u -> %ux%u | %.1f FPS (%.2f ms) | bounces %d | fix %u | T: toggle denoiser", (app.mode < 0 || app.noDn) ? "No denoiser (bilinear)" : app.useSvgf ? (g_svTaa ? "SVGF + FSR1 + TAA" : "SVGF + FSR1") : app.useTfSR ? "Transformer-SR (learned upscaling)" : app.useTf ? "Transformer denoiser" : app.useCustom ? "Custom learned denoiser" : "DLSS-RR", App::ModeName(app.mode), app.renderW, app.renderH, g_dispW, g_dispH, fcount / el, 1000.0 * el / fcount, app.bounces, g_dnFix);
