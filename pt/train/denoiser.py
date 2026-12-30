@@ -1089,9 +1089,9 @@ def step_sr(net, cat, jit, st, reset, dw, dh):
         if MED_CAND and ex:
             with torch.no_grad():
                 mh = med5c(h0)
-                e0 = ex[0] - mh; e1 = ex[1] - mh; e2 = ex[2] - mh
-                eeP = torch.maximum(torch.maximum(e0.amax(1, keepdim=True), e1.amax(1, keepdim=True)), e2.amax(1, keepdim=True))
-                eeN = -torch.minimum(torch.minimum(e0.amin(1, keepdim=True), e1.amin(1, keepdim=True)), e2.amin(1, keepdim=True))
+                d0 = ex[0] - mh; d1 = ex[1] - mh; d2 = ex[2] - mh  # not e0: that is the est channel offset, read again below
+                eeP = torch.maximum(torch.maximum(d0.amax(1, keepdim=True), d1.amax(1, keepdim=True)), d2.amax(1, keepdim=True))
+                eeN = -torch.minimum(torch.minimum(d0.amin(1, keepdim=True), d1.amin(1, keepdim=True)), d2.amin(1, keepdim=True))
                 ee = torch.where(dvp >= dvn, eeP, eeN)  # only ask the current frame to confirm the side the history deviates to
                 sup = ((ee / dv.clamp(min=1e-4)).clamp(0, 1) / SUP_T).clamp(0, 1)
                 # v30 gates (mirror dn.hlsl): unwrap the 5x5 history neighbourhood once, then
@@ -1099,9 +1099,9 @@ def step_sr(net, cat, jit, st, reset, dw, dh):
                 #  nbMax/nbMin = neighbourhood extremes, used to keep the median off pixels merely part-way up a smooth ramp
                 hs = h0.amax(1, keepdim=True); hm = h0.amin(1, keepdim=True)
                 u = F.pad(h0, (2, 2, 2, 2), mode='replicate').unfold(2, 5, 1).unfold(3, 5, 1)  # B,C,H,W,5,5
-                ab = (h0.unsqueeze(-1).unsqueeze(-1) - u).abs().amax(1)
+                ab = (h0.unsqueeze(-1).unsqueeze(-1) - u).abs().amax(1, keepdim=True)  # B,1,H,W,5,5
                 valid = torch.ones_like(ab); valid[..., 2, 2] = 0
-                strc = ((ab < 0.70 * dv.unsqueeze(-1)) & (valid > 0.5)).sum((4, 5), keepdim=False).float()
+                strc = ((ab < 0.70 * dv.unsqueeze(-1).unsqueeze(-1)) & (valid > 0.5)).sum((4, 5), keepdim=False).float()
                 um = (u.amax(1, keepdim=True) * valid + (-1e9) * (1 - valid)).amax((4, 5))
                 un = (u.amin(1, keepdim=True) * valid + (1e9) * (1 - valid)).amin((4, 5))
                 isoGate = (1.0 - strc).clamp(0, 1)
