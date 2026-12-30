@@ -80,7 +80,7 @@ static std::vector<int> g_pressed;
 static bool g_quit;
 static bool g_liveCam = false;
 static float g_clampMax = 60.f, g_refClamp = 60.f, g_tfsrClamp = 16.f; static uint32_t g_spp = 1; static bool g_dither = true;
-static std::string g_tfsrModel = "denoiser_tfsr_v30.bin"; // transformer-SR weight file picked by --denoiser (tfsr / tfsr10 / tfsr30); v30 is the default
+static std::string g_tfsrModel = "denoiser_tfsr.bin"; // transformer-SR weight file: the shipped default is denoiser_tfsr.bin, which holds the "v30" state; --denoiser tfsr10 / tfsr11 / tfsr30 pick a versioned file explicitly
 static float g_forceFrameMs = 0;
 static float g_fixedDt = 0;        // --fixed-dt <sec>: force the per-frame animation step (deterministic headless captures)
 static bool g_mirrorPsr = true, g_psrPlanar = true;    // --psr-any: PSR on all smooth metal (default: only large planar mirrors, scene.h MarkMirrors); guide buffers of smooth metal mirrors describe the reflected surface (--no-mirror-psr: the mirror plane itself)
@@ -2671,6 +2671,10 @@ int main(int argc, char** argv)
         app.InitVulkan(g_hwnd, debug, !noDlss); app.InitScene(); app.InitPipelines(dir);
         app.mode = startMode;
         app.LoadDnWeights(dir + "denoiser.bin"); app.LoadDnTfWeights(dir + "denoiser_tf.bin"); app.LoadDnTfSRWeights(dir + g_tfsrModel);
+        if (g_denoiser == 5 && !app.dnSROk && g_tfsrModel != "denoiser_tfsr.bin") {  // explicitly picked versioned file missing: fall back to the shipped default before dropping Transformer-SR
+            printf("%s not found - falling back to denoiser_tfsr.bin.\n", g_tfsrModel.c_str());
+            g_tfsrModel = "denoiser_tfsr.bin"; app.LoadDnTfSRWeights(dir + g_tfsrModel);
+        }
         if (g_denoiser == 5 && !app.dnSROk) { g_denoiser = app.dnTfOk ? 3 : 0; printf("%s not found - using the %s denoiser instead.\n", g_tfsrModel.c_str(), g_denoiser == 3 ? "transformer" : "conv U-Net"); }
         if (!noDlss && app.rayQueryHw) {
             try { app.InitNGX(dir); }
