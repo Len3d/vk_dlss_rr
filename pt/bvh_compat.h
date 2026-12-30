@@ -143,6 +143,7 @@ inline ComputeBvhData BuildComputeBvh(const std::vector<VertexT>& vertices,
 
     while (true) {
         const uint32_t numPrims = current.right - current.left;
+        if (current.depth > 1) centroidBounds = current.centroid;  // bin over this node's own centroid bounds, not the whole scene's
 
         if (numPrims > 1 && current.depth < kMaxDepth) {
             Box binBounds[3][kNumBins];
@@ -153,6 +154,7 @@ inline ComputeBvhData BuildComputeBvh(const std::vector<VertexT>& vertices,
             for (int axis = 0; axis < 3; ++axis) {
                 const float extent = centroidBounds.mx[axis] - centroidBounds.mn[axis];
                 binFactor[axis] = extent > 0.0f ? 0.999f * kNumBins / extent : 0.0f;
+                if (!std::isfinite(binFactor[axis])) binFactor[axis] = 0.0f;  // extent too small to divide by: treat the axis as flat
             }
 
             for (uint32_t slot = current.left; slot < current.right; ++slot) {
