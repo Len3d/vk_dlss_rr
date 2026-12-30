@@ -875,18 +875,30 @@ public:
         bgi = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR }; bgi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
         bgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR; bgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR; bgi.geometryCount = 1; bgi.pGeometries = &g;
     }
-    // compute fallback: rebuild the flat SAH BVH over the current (animated) vertices and stage it. The node/index buffers are re-created
-    // when the triangle count changes, which only happens in ApplyAnim, before the descriptors are rewritten.
+    // points the BVH bindings of the compute fallback at the current node/index buffers
+    void WriteFlatBvhDescriptors() {
+        VkDescriptorBufferInfo ni = { bvhNodeBuf.b, 0, VK_WHOLE_SIZE }, ii = { bvhIndexBuf.b, 0, VK_WHOLE_SIZE };
+        const uint32_t bind[3] = { 1, 22, 23 }; VkWriteDescriptorSet w[3] = {};
+        for (int i = 0; i < 3; ++i) {
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[i].dstSet = dset; w[i].dstBinding = bind[i]; w[i].descriptorCount = 1;
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = i < 2 ? &ni : &ii;
+        }
+        vkUpdateDescriptorSets(dev, 3, w, 0, nullptr);
+    }
+    // compute fallback: rebuild the flat SAH BVH over the current (animated) vertices and stage it. The node count changes with the pose, so
+    // the node buffer only grows, and growing it in the middle of an animation needs the descriptors rewritten. That is safe here: Submit
+    // waits for the previous frame, and Render binds the set after RecordAnim.
     void StageFlatBvh() {
         ComputeBvhData cb = BuildComputeBvh(scene.v, scene.i);
         const VkDeviceSize nb = (VkDeviceSize)cb.nodes.size() * sizeof(ComputeBvhNode), ib = (VkDeviceSize)cb.primIndices.size() * 4;
-        if (nb != bvhNodeBytes || ib != bvhIndexBytes) {
+        if (nb > bvhNodeBuf.size || ib != bvhIndexBytes) {
             FreeBuf(bvhNodeBuf); FreeBuf(bvhIndexBuf); FreeBuf(bvhStage);
             const VkBufferUsageFlags u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             bvhNodeBuf = MakeBuffer(nb, u, false); bvhIndexBuf = MakeBuffer(ib, u, false);
             bvhStage = MakeBuffer(nb + ib, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
-            bvhNodeBytes = nb; bvhIndexBytes = ib;
+            if (dset) WriteFlatBvhDescriptors();
         }
+        bvhNodeBytes = nb; bvhIndexBytes = ib;
         memcpy(bvhStage.map, cb.nodes.data(), (size_t)nb);
         memcpy((uint8_t*)bvhStage.map + nb, cb.primIndices.data(), (size_t)ib);
         bvhFlatDirty = true;
@@ -904,7 +916,7 @@ public:
         FreeBuf(prevPosBuf); FreeBuf(dynStage);
         prevPosBuf = MakeBuffer((VkDeviceSize)anim.nDynV * 12, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
         dynStage = MakeBuffer((VkDeviceSize)anim.nDynV * 44 + scene.mats.size() * sizeof(Mat) + 256, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
-        if (!rayQueryHw) { StageFlatBvh(); animDirty = true; BeginCmd(); RecordAnim(animT, animT); EndCmd(); return; }
+        if (!rayQueryHw) { StageFlatBvh(); animDirty = true; BeginCmd(); if (!RecordAnim(animT, animT)) RecordFlatBvh(); EndCmd(); return; }
         if (dynBlas) { pfnDestroyAS(dev, dynBlas, nullptr); dynBlas = VK_NULL_HANDLE; }
         FreeBuf(dynBlasBuf); FreeBuf(dynScratch);
         VkAccelerationStructureInstanceKHR in[2] = {};
