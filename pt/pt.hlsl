@@ -771,6 +771,21 @@ float2 ProjectToPixel(float4x4 vp, float3 P, uint2 dim)
     return float2((ndc.x * 0.5 + 0.5) * dim.x, (0.5 - ndc.y * 0.5) * dim.y);
 }
 
+// --guide-abl (padM bits 3..7, diagnostic): replace a guide channel by a constant to measure how much a denoiser relies on it.
+// 1: specular albedo = 0, 2: roughness = 1, 4: roughness = 0, 8: diffuse albedo = 0.5 grey, 16: normal = view direction
+void AblateGuides(uint2 px, float3 V)
+{
+    const uint ab = padM >> 3;
+    if (ab == 0) return;
+    if ((ab & 1) != 0) oSpecular[px] = float4(0, 0, 0, 1);
+    if ((ab & 8) != 0) oDiffuse[px] = float4(0.5, 0.5, 0.5, oDiffuse[px].a);
+    float4 n = oNormRgh[px];
+    if ((ab & 2) != 0) n.w = 1;
+    if ((ab & 4) != 0) n.w = 0;
+    if ((ab & 16) != 0) n.xyz = V;
+    oNormRgh[px] = n;
+}
+
 // tint: transmittance of the smooth glass in front of the surface (primary surface replacement), specAdd: that glass' reflectance
 void WriteGuides(uint2 px, SurfHit s, float3 V, bool emitter, float3 tint = 1, float specAdd = 0)
 {
@@ -795,6 +810,7 @@ void WriteGuides(uint2 px, SurfHit s, float3 V, bool emitter, float3 tint = 1, f
     float2 cur = ProjectToPixel(viewProj, s.P, uint2(renderW, renderH));
     float2 prv = ProjectToPixel(prevViewProj, s.prevP, uint2(renderW, renderH));
     oMotion[px] = prv - cur;
+    AblateGuides(px, V);
 }
 
 void WriteSkyGuides(uint2 px, float3 dir, float3 tint = 1)
@@ -804,6 +820,7 @@ void WriteSkyGuides(uint2 px, float3 dir, float3 tint = 1)
     oNormRgh[px] = float4(-dir, 1);
     oDepth[px] = 1e5; oExpZ[px] = 1e5;
     oMotion[px] = 0;
+    AblateGuides(px, -dir);
 }
 
 // Primary hit on smooth glass: follow the dominant refraction chain deterministically and write the guides (albedo tinted by
@@ -843,6 +860,9 @@ void WriteGuidesPsr(uint2 px, SurfHit s, float3 d, uint seed)
 // (mirror-image) position: albedo tinted by the mirror reflectance, normal mirrored back, depth / motion of the virtual point.
 bool IsMirror(SurfHit s) { return (padM & 1) != 0 && ((padM & 2) == 0 || s.planar) && s.transmission < 0.5 && s.metal >= 0.9 && s.coat < 0.5 && s.rough * s.rough <= PSR_ALPHA; }
 
+// padM bit 2 (dump mode only): flag PSR-mirror pixels in the diffuse alpha (training loss mask; no runtime consumer reads it)
+void MarkMirrorPx(uint2 px) { if ((padM & 4) != 0) { float4 t = oDiffuse[px]; oDiffuse[px] = float4(t.rgb, 0); } }
+
 void WriteGuidesMirror(uint2 px, SurfHit s, float3 d, uint seed)
 {
     const float3 d0 = d; float3 tint = 1; float tv = length(s.P - camPos);
@@ -857,7 +877,7 @@ void WriteGuidesMirror(uint2 px, SurfHit s, float3 d, uint seed)
         float eps = 2e-3 * max(1.0, length(s.P) * 1e-3);
         Hit h = TraceRay(s.P + s.Ng * (dot(nd, s.Ng) < 0 ? -eps : eps), nd, 1e4, seed + i);
         mN[nm++] = s.N;
-        if (!h.hit) { WriteSkyGuides(px, d0, saturate(tint)); return; }
+        if (!h.hit) { WriteSkyGuides(px, d0, saturate(tint)); MarkMirrorPx(px); return; }
         tv += h.t; d = nd;
         s = Shade(h, nd, 0);
     }
@@ -866,6 +886,7 @@ void WriteGuidesMirror(uint2 px, SurfHit s, float3 d, uint seed)
     SurfHit sv = s;
     sv.P = camPos + d0 * tv; sv.prevP = sv.P + disp + mDisp; sv.N = Nv;
     WriteGuides(px, sv, -d0, s.pureEmitter, saturate(tint), 0);
+    MarkMirrorPx(px);
 }
 
 [numthreads(8, 8, 1)]

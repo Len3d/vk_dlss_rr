@@ -82,6 +82,8 @@ p.add_argument('--cew', type=float, default=0.0, help='cold-frame (t < 4 after a
 p.add_argument('--cold-no-samples', action='store_true', help='tfsr: raw-sample KPN candidates only on pixels with valid history')
 p.add_argument('--deep', action='store_true', help='tfsr: extra 1/16 + 1/32 pyramid levels under the 1/8 global branch (large receptive field)')
 p.add_argument('--v11', action='store_true', help='tfsr v11: noisy-radiance affinity inputs, learned level-0 tap trust (firefly rejection), pyramid levels 3/4')
+p.add_argument('--v34', action='store_true', help='tfsr v34: 9th render-stem input plane = internal temporal variance feature (denoiser._v34_feat, mirrors dn.hlsl DnVar); scale-1 dumps only')
+p.add_argument('--v35', action='store_true', help='tfsr v35: the internal variance plane also enters the display branch, so the a-trous level weights see convergence (implies --v34); scale-1 dumps only')
 p.add_argument('--ffw', type=float, default=0.0, help='weight of the firefly loss (tonemapped 5x5 high-pass of the output above the reference by > 0.04), all frames')
 p.add_argument('--bpw', type=float, default=0.0, help='weight of the cold-frame (t < 4) band-pass (5 px - 17 px box) error loss (blotches)')
 p.add_argument('--spw', type=float, default=0.0, help='weight of the speck loss: tonemapped luma above its 5x5 median by > --sp-thr where the reference is locally flat, '
@@ -100,6 +102,8 @@ p.add_argument('--new-lr-mult', type=float, default=1.0, help='learning-rate mul
 p.add_argument('--trim', action='store_true', help='tfsr v13: levels 3 / 4 pyramid inputs use a per-channel trimmed mean (4 samples, maximum dropped) instead of the 2x2 box mean, so a 1spp firefly cannot fold its energy into the coarse buffer')
 p.add_argument('--vfix', type=float, default=0.0, help='tfsr v14: replace (not down-weight) the value of an isolated bright sample before any tap sees it; threshold on o = log1p(l) - max8(log1p(l)), 0 = off')
 p.add_argument('--med-lr-mult', type=float, default=100.0, help='v20: learning-rate multiplier of mb, the global offset of the median-of-history logit')
+p.add_argument('--stp-cand', action='store_true', help='v40: two more KPN candidates = an edge-stopped average of the accumulated field at radius 2 and 4; '
+                    'the mixture learns, per pixel, how much extra spatial blur this pixel takes (no hand-set dial). Needs --med-cand and --aa-r 2')
 p.add_argument('--med-cand', action='store_true', help='v20: one more KPN candidate = the 5x5 median of the history field; the '
                     'network picks by itself between the history and its median per pixel (extra display-head logit, .bin layout unchanged)')
 p.add_argument('--med-mb', type=float, default=None, help='v25: fixed operating point of the median-of-history logit (overrides the loaded mb, which is then frozen and baked into dn.hlsl MED_MB)')
@@ -113,14 +117,52 @@ p.add_argument('--speck-s', type=int, default=64, help='v19: display-res size of
 p.add_argument('--speck-min', type=float, default=0.15, help='v19: minimum log-luma excess over the 3x3 max for a pixel to count as a firefly')
 p.add_argument('--log-every', type=int, default=50, help='step log interval')
 p.add_argument('--run-until', type=int, default=0, help='stop after this many steps (chunked foreground runs); the lr schedule still uses --steps')
+p.add_argument('--sh-med', action='store_true', help='v30m: median-of-history logit mirrors dn.hlsl exactly (MED_MB / PERS_G constants + sup / iso / ext gates, persistence carried along the motion) instead of the v24-era net.mb + relu(row)')
+p.add_argument('--ds-hist', action='store_true', help='v42ds: total+specular recurrent state, independent diffuse/specular 19-way temporal weights; uses the two free v30 head rows')
+p.add_argument('--ds-row-mult', type=float, default=1.0, help='v42ds: post-clipping gradient multiplier for ONLY the two new display-head rows, so the v30 backbone keeps its original effective LR')
+p.add_argument('--ds-spec-only', action='store_true', help='v42ds2: only specular history gets the new logit offset; diffuse remains at the shared v30 weights')
+p.add_argument('--ds-full', action='store_true', help='v43dsf: full independent 19-logit specular head, copied row-for-row from v30 at warm start')
+p.add_argument('--ds-split-bias', type=float, default=None, help='override the specular-fraction logit bias (v42 default -3; 0 activates the albedo-prior split)')
+p.add_argument('--keep-med', action='store_true', help='v30m: with --init and --med-cand, keep the loaded median-of-history logit row instead of zeroing it (fine-tune a model that already uses it)')
+p.add_argument('--data-mot', default='', help='v30m: comma-separated steady camera-motion datasets with per-frame references (data_slow, data_dyn_slow)')
+p.add_argument('--mot-frac', type=float, default=0.0, help='v30m: fraction of batches drawn from --data-mot as a long no-grad warm-up followed by a BPTT window')
+p.add_argument('--mot-t', type=int, default=12, help='v30m: BPTT window of the motion batches')
+p.add_argument('--mot-b', type=int, default=2, help='v30m: batch of the motion batches')
+p.add_argument('--mot-warm', default='16,48', help='v30m: min,max no-grad warm-up frames of the motion batches (converged history, as at runtime)')
+p.add_argument('--mfw', type=float, default=0.0, help='v30m: weight of the motion-flicker loss: multi-scale (8 / 16 / 32 px) low-pass of the tonemapped-luma error change e_t - warp(e_t-1), warped along the display reprojection, on pixels with valid history (reference-relative, so legitimate view-dependent change is free)')
+p.add_argument('--mf-one', action='store_true', help='v30m2: one-sided motion-flicker loss - only error growth or a sign flip of the windowed error vs the (detached) warped previous error is penalised, so trails / lag decaying toward the reference after a disocclusion or a shading change are not taxed')
+p.add_argument('--mf-t0', type=int, default=8, help='v30m: the motion-flicker loss starts this many frames after a history reset (the cold-start convergence is a wanted error change)')
+p.add_argument('--tlw', type=float, default=0.0, help='v30m3: weight of the trail loss: 9 px low-passed error on pixels whose history went stale in the last few frames (reference change along the motion, carried along the motion with --tl-decay), normalised by the mask area')
+p.add_argument('--tl-decay', type=float, default=0.85, help='v30m3: per-frame decay of the warped trail mask')
+p.add_argument('--tl-ref', type=float, default=0.02, help='v30m3: a trail starts where the 5 px low-passed tonemapped reference changes by more than this along the display reprojection, i.e. where even a perfect history is stale (contrasting disocclusions, reflections, moving highlights); soft ramp to 2x')
+p.add_argument('--tl-dis', action='store_true', help='v30m3: also start trails at the (broad, ~45%% of pixels on pan data) legacy disocclusion mask')
+p.add_argument('--tl-k', type=int, default=9, help='v30m4: low-pass window (odd, px) of the trail-loss error; smaller keeps the trails of thin objects (taps, their reflections) from averaging out')
+p.add_argument('--tl-floor', type=float, default=0.02, help='v30m3: the trail-loss normaliser is at least this fraction of the pixels (no huge weights on tiny masks)')
+p.add_argument('--mirw', type=float, default=0.0, help='v30m5: weight of the PSR-mirror loss: per-pixel + 8 px low-passed tonemapped error on mirror pixels (dump diffuse alpha 0, Seq.mirror), normalised by the mirror area')
+p.add_argument('--mir-tl', type=float, default=0.0, help='v30m5: weight of the trail loss restricted to PSR-mirror pixels (reflections dragged along the motion), normalised by the mirror trail area')
+p.add_argument('--mlw', type=float, default=0.0, help='v30m6: weight of the motion low-frequency loss: 5 / 9 px low-passed tonemapped error on every pixel of the --data-mot frames (smear / lag bias left after a pan)')
+p.add_argument('--gw-mot', type=float, default=1.0, help='v30m6: multiplier of --gw on the --data-mot frames (texture detail lost to repeated history resampling under motion)')
+p.add_argument('--v60', action='store_true', help='v60: fast history + history-change features + fast / rectified history candidates (new zero-initialized modules on the v30 graph)')
+p.add_argument('--v60-lr-mult', type=float, default=1.0, help='v60: learning-rate multiplier of the new v60 modules (Adam is gradient-scale invariant, so this is the only way to move them faster)')
 args = p.parse_args()
-import denoiser; denoiser.FIX = args.fix; denoiser.LEGACY = args.legacy; denoiser.IN_CLAMP = args.in_clamp; denoiser.NO_SAMPLES = 'cold' if args.cold_no_samples else args.no_samples; denoiser.set_aa(args.aa_r, args.aa_sig, tuple(float(x) for x in args.aa_edge.split(',')) if args.aa_edge else None)
+import denoiser; denoiser.V34 = bool(args.v34 or args.v35); denoiser.V35 = bool(args.v35); denoiser.FIX = args.fix; denoiser.LEGACY = args.legacy; denoiser.IN_CLAMP = args.in_clamp; denoiser.NO_SAMPLES = 'cold' if args.cold_no_samples else args.no_samples; denoiser.set_aa(args.aa_r, args.aa_sig, tuple(float(x) for x in args.aa_edge.split(',')) if args.aa_edge else None)
 if args.v11: denoiser.set_v11(True)
 if args.trim: denoiser.AF_TRIM = True
 if args.vfix > 0: denoiser.AF_VFIX = args.vfix
 if args.hgate: denoiser.set_hgate(True)
 if args.med_cand: denoiser.set_med_cand(True)
+if args.stp_cand: denoiser.set_stp_cand(True)
 if args.tp: denoiser.AF_TPL = tuple(float(x) for x in args.tp.split(','))
+if args.sh_med: denoiser.SH_MED = True
+if args.v60: denoiser.set_v60(True)
+if args.ds_full: args.ds_hist = True
+if args.ds_hist:
+    if args.stp_cand or args.fix: raise ValueError('--ds-hist currently targets the v30 path and is mutually exclusive with --stp-cand / --fix')
+    if args.ds_full and args.ds_spec_only: raise ValueError('--ds-full and --ds-spec-only select different dual-head modes')
+    denoiser.DS_HIST = True
+    denoiser.DS_SPEC_ONLY = args.ds_spec_only
+    denoiser.DS_FULL = args.ds_full
+if args.ds_split_bias is not None: denoiser.DS_SPLIT_BIAS = args.ds_split_bias
 if args.out is None: args.out = {'conv': os.path.join(_PT, 'bin', 'denoiser.bin'), 'tf': os.path.join(_PT, 'bin', 'denoiser_tf.bin'), 'tfsr': os.path.join(_PT, 'bin', 'denoiser_tfsr.bin')}[args.arch]
 if args.ckpt is None: args.ckpt = {'conv': os.path.join(_HERE, 'ckpt.pt'), 'tf': os.path.join(_HERE, 'ckpt_tf.pt'), 'tfsr': os.path.join(_HERE, 'ckpt_tfsr.pt')}[args.arch]
 export_fn = {'conv': export, 'tf': export_tf, 'tfsr': export_tfsr}[args.arch]
@@ -137,6 +179,7 @@ def load_set(d):
         for f in glob.glob(os.path.join(root, '**', 's*_x*.bin'), recursive=True):
             sub = os.path.dirname(f)
             if f.endswith('_dn.bin') or f.endswith('_pool.bin'): continue
+            if denoiser.V34 and not f.endswith('_x1.bin'): continue  # v34: the moment state is defined at render resolution, so only native-scale dumps
             if os.path.normcase(os.path.abspath(sub)) != os.path.normcase(os.path.abspath(root)) and not os.path.exists(os.path.join(sub, 'done')): continue
             files.append(f)
     seqs = [Seq(f) for f in sorted(files)]
@@ -163,6 +206,10 @@ for s in (load_set(args.data_long) if args.data_long else []):
     long_by_scale.setdefault(round(s.scale, 2), []).append(s)
 val_long = [s for s in load_set(args.val_long) if round(s.scale, 2) in (1.5, 2.0)] if args.val_long else []
 print({k: len(v) for k, v in long_by_scale.items()}, 'long static train;', len(val_long), 'long static val')
+mot_by_scale = {}
+for s in (load_set(args.data_mot) if args.data_mot else []):
+    if s.ref_frames > 1: mot_by_scale.setdefault(round(s.scale, 2), []).append(s)
+if mot_by_scale: print({k: len(v) for k, v in mot_by_scale.items()}, 'motion train')
 spec_by_scale = {}
 for s in spec:
     spec_by_scale.setdefault(round(s.scale, 2), []).append(s)
@@ -180,12 +227,23 @@ def metal_mask(cat, dw, dh):
     return F.interpolate(m, size=(dh, dw), mode='nearest')
 
 
+MIRM = args.mirw > 0 or args.mir_tl > 0
+
+
 def make_batch():
     if args.single:
         sc = random.choice(list(by_scale.keys()))
         pool = by_scale[sc] + long_by_scale.get(sc, [])
         seqs = random.sample(pool, min(args.sb, len(pool)))
         return _load(seqs, random.randint(0, min(s.frames for s in seqs) - 1), 1, 0) + (True,)
+    if mot_by_scale and random.random() < args.mot_frac:
+        # v30m: steady camera motion from a converged history (the runtime case where the motion flicker shows): long no-grad
+        # warm-up, then a BPTT window scored with the warped motion-flicker loss
+        sc = random.choice(list(mot_by_scale.keys()))
+        seqs = random.sample(mot_by_scale[sc], min(args.mot_b, len(mot_by_scale[sc]))); T = args.mot_t
+        nfr = min(s.frames for s in seqs); w0, w1 = (int(x) for x in args.mot_warm.split(','))
+        W = min(random.randint(w0, w1), nfr - T); s0 = random.randint(0, nfr - T - W)
+        return _load(seqs, s0, T, W) + (False, True)  # 9th item: motion batch (--mlw / --gw-mot)
     if long_by_scale and random.random() < args.long_frac:
         # long static view: converge the history for 16..(frames - T) frames without gradients, then train on a T-frame window
         sc = random.choice(list(long_by_scale.keys()))
@@ -260,6 +318,7 @@ def _load(seqs, s0, T, W, speck=0):
         c, j, r = [], [], []
         for s in seqs:
             jit, cat = s.frame(s0 + t)
+            if MIRM: cat = np.concatenate([cat, s.mirror(s0 + t)[None]], 0)  # 18th channel: PSR-mirror mask, split off before the network
             c.append(cat); j.append(jit); r.append(s.ref(s0 + t).transpose(2, 0, 1))
         cats.append(torch.from_numpy(np.stack(c))); jits.append(torch.from_numpy(np.stack(j))); refs.append(torch.from_numpy(np.stack(r)))
     if speck:
@@ -290,7 +349,9 @@ if _tpp and args.tp_lr_mult <= 0.0:
 _slow = [p_ for p_ in _slow if all(p_ is not q_ for q_ in _tpp)]
 _mb = [p_ for p_ in (getattr(net, 'mb', None), getattr(net, 'pg', None)) if p_ is not None]
 _slow = [p_ for p_ in _slow if all(p_ is not q_ for q_ in _mb)]
-opt = torch.optim.Adam([{'params': _mb, 'mult': args.med_lr_mult}] + [{'params': [net.ga], 'mult': args.hg_lr_mult} if getattr(net, 'ga', None) is not None else {'params': [], 'mult': 1.0}] + [{'params': _slow, 'mult': 1.0}] + ([{'params': _fast, 'mult': args.new_lr_mult}] if _fast else []) + ([{'params': _tpp, 'mult': args.tp_lr_mult}] if _tpp else []), lr=args.lr)
+_v6 = [p_ for n_, p_ in net.named_parameters() if n_.startswith('v60')]
+_slow = [p_ for p_ in _slow if all(p_ is not q_ for q_ in _v6)]
+opt = torch.optim.Adam([{'params': _mb, 'mult': args.med_lr_mult}] + [{'params': [net.ga], 'mult': args.hg_lr_mult} if getattr(net, 'ga', None) is not None else {'params': [], 'mult': 1.0}] + [{'params': _slow, 'mult': 1.0}] + ([{'params': _fast, 'mult': args.new_lr_mult}] if _fast else []) + ([{'params': _tpp, 'mult': args.tp_lr_mult}] if _tpp else []) + ([{'params': _v6, 'mult': args.v60_lr_mult}] if _v6 else []), lr=args.lr)
 start = 0
 if args.resume and os.path.exists(args.ckpt):
     ck = torch.load(args.ckpt); net.load_state_dict(ck['net']); opt.load_state_dict(ck['opt']); start = ck['step']
@@ -303,17 +364,40 @@ elif args.init and args.arch == 'tfsr' and 'convs.10.weight' not in torch.load(a
 elif args.init and args.arch == 'tfsr' and net.wide and 'convs.11.weight' not in torch.load(args.init)['net']:
     net.widen_from(torch.load(args.init)['net']); print('wide transformer-SR warm-started (function-preserving) from narrow checkpoint', args.init)
 elif args.init:
-    sd = torch.load(args.init)['net']; own = net.state_dict()
+    sd = torch.load(args.init)['net']; own = net.state_dict(); ds_copy = False
     for k in own:
         if k not in sd: sd[k] = own[k]; print('new param (default init)', k)
-    for k, v in sd.items():
+    for k in list(sd.keys()):
+        v = sd[k]
+        if k not in own:  # checkpoints from earlier generation (e.g. a separate median bias) carry params the current arch bakes into dn.hlsl
+            print('dropped param not in current arch:', k); del sd[k]; continue
+        if v.dim() == 4 and v.shape[0] > own[k].shape[0]:  # rows retired to a shader constant: they are all-zero, dropping them keeps the function
+            bkey = k[:-len('.weight')] + '.bias'
+            bias = sd[bkey].float() if bkey in sd else torch.zeros(v.shape[0])
+            dead = [i for i in range(v.shape[0]) if float(v[i].abs().max()) == 0.0 and float(bias[i]) == 0.0]
+            need = v.shape[0] - own[k].shape[0]
+            if len(dead) >= need:
+                keep = [i for i in range(v.shape[0]) if i not in dead[:need]]
+                print('retired rows dropped from', k, dead[:need])
+                sd[k] = v[keep]
+                if bkey in sd: sd[bkey] = sd[bkey][keep]
+                v = sd[k]
         if own[k].shape != v.shape:  # new input channels appended at the end: zero weights keep the warm-started function unchanged
-            nv = torch.zeros_like(own[k]); nv[tuple(slice(0, n) for n in v.shape)] = v; sd[k] = nv; print('extended', k, tuple(v.shape), '->', tuple(nv.shape))
+            # v43dsf's additional specular rows are pre-initialized as a copy of the v30 logits; preserve them while extending.
+            nv = own[k].clone() if args.ds_full and k.startswith('convs.11.') else torch.zeros_like(own[k])
+            nv[tuple(slice(0, n) for n in v.shape)] = v; sd[k] = nv; print('extended', k, tuple(v.shape), '->', tuple(nv.shape))
+            if args.ds_full and k == 'convs.11.weight': ds_copy = True
     net.load_state_dict(sd)
+    if ds_copy:
+        with torch.no_grad():
+            c = net.convs[-1]; d0 = denoiser.ds_e0(net.afk)
+            for j, r in enumerate(denoiser.kpn_logit_rows(net.afk)):
+                c.weight[d0 + 1 + j].copy_(c.weight[r]); c.bias[d0 + 1 + j].copy_(c.bias[r])
+        print('initialized independent specular logits from the extended v30 base rows')
     if args.v11 and torch.load(args.init)['net']['af.0.weight'].shape[1] == 32:  # warm start from v10: the unused head rows 18/19 become the trust logit (start uniform)
         with torch.no_grad(): net.af[1].weight[18:].zero_(); net.af[1].bias[18:].zero_()
         print('v11: trust logit reset')
-    if args.med_cand:
+    if args.med_cand and not args.keep_med:
         with torch.no_grad():
             _c = net.convs[-1]; _m = denoiser.med_e0(net.afk)
             _c.weight[_m:].zero_(); _c.bias[_m:] = 0.0
@@ -326,6 +410,11 @@ elif args.init:
                 with torch.no_grad(): net.mb.fill_(args.med_mb)
                 net.mb.requires_grad_(False)
                 print('v25: median operating point FROZEN at %.4f (bake the same value into dn.hlsl MED_MB)' % float(net.mb))
+    if args.med_cand and args.keep_med: print('v30m: median-of-history logit row kept from', args.init)
+    if args.sh_med:  # the shader constants MED_MB / PERS_G replace both learned scalars, keep them unchanged in the export
+        for _p_ in (getattr(net, 'mb', None), getattr(net, 'pg', None)):
+            if _p_ is not None: _p_.requires_grad_(False)
+        print('v30m: shader-mirrored median gate (MED_MB %.2f, PERS_G %.4f), mb / pg frozen' % (denoiser.SH_MED_MB, denoiser.SH_PERS_G))
     if args.aa_reset:
         with torch.no_grad():
             c = net.convs[-1]; a0 = est_base(net.afk) + 8; c.weight[a0:].zero_(); c.bias[a0:] = 0
@@ -397,6 +486,60 @@ def wide_lf_loss(e):
         ox, oy = random.randrange(min(k // 2, w) + 1), random.randrange(min(k // 2, h) + 1)
         l = l + F.avg_pool2d(e[..., oy:, ox:], k, k // 2).abs().mean()
     return l
+
+
+_LW = None
+
+
+def motion_flicker_loss(e, eprev, pxy, dis):
+    # v30m: the frame-to-frame change of the low-frequency error, measured along the motion. e_t - warp(e_t-1) is
+    # (o_t - warp o_t-1) - (r_t - warp r_t-1): view-dependent shading that the reference also changes costs nothing, only
+    # the output's own boil / blotch drift does. Same measure as mflick.py eLF (there: RMS of a 9 px box), here a masked
+    # L1 of 8 / 16 / 32 px overlapping windows at a random offset so no fixed grid can hide the blotches.
+    global _LW
+    if _LW is None or _LW.device != e.device: _LW = torch.tensor([0.2126, 0.7152, 0.0722], device=e.device).view(1, 3, 1, 1)
+    H, W = e.shape[-2:]
+    g = torch.stack([pxy[:, 0] / W * 2 - 1, pxy[:, 1] / H * 2 - 1], -1)
+    ec = (e * _LW).sum(1, keepdim=True)
+    ep = F.grid_sample((eprev.detach() if args.mf_one else eprev) * _LW, g, mode='bilinear', padding_mode='border', align_corners=False).sum(1, keepdim=True)
+    inb = ((pxy[:, 0] >= 0) & (pxy[:, 0] < W) & (pxy[:, 1] >= 0) & (pxy[:, 1] < H)).float().unsqueeze(1)
+    v = -F.max_pool2d(-(inb * (1 - dis)), 5, 1, 2)  # 2 px erosion: no bilinear footprint across a disocclusion edge
+    l = 0
+    for k, wk in ((8, 1.0), (16, 1.0), (32, 0.5)):
+        if min(H, W) < 2 * k: continue
+        ox, oy = random.randrange(k // 2), random.randrange(k // 2)
+        vs = F.avg_pool2d(v[..., oy:, ox:], k, k // 2)
+        a = F.avg_pool2d((ec * v)[..., oy:, ox:], k, k // 2) / vs.clamp(min=1e-3)
+        b = F.avg_pool2d((ep * v)[..., oy:, ox:], k, k // 2) / vs.clamp(min=1e-3)
+        if args.mf_one:  # distance from [min(0, b), max(0, b)]: error growth / sign flips cost, decay toward the reference is free
+            lp = F.relu(a - b.clamp(min=0)) + F.relu(b.clamp(max=0) - a)
+        else:
+            lp = (a - b).abs()
+        m = (vs > 0.5).float()
+        l = l + wk * (lp * m).sum() / m.sum().clamp(min=1)
+    return l
+
+
+def trail_step(trail, rprev, ref, t):
+    # v30m3: where stale history can still show. A pixel starts a trail where the reference itself changes along the
+    # display reprojection (so even a perfect history would be wrong there: contrasting disocclusions, reflections,
+    # moving highlights); the mask is then carried along the motion and decays, so the frames the network needs to let
+    # go of the old history are scored too, not just the first one (ghost_mask).
+    with torch.no_grad():
+        rt_ = tm(ref)
+        pxy, dis = denoiser.LAST_PXY, denoiser.LAST_DIS
+        if t == 0 or pxy is None or pxy.shape[0] != ref.shape[0] or pxy.shape[-2:] != ref.shape[-2:]:
+            return None, rt_
+        H, W = ref.shape[-2:]
+        g = torch.stack([pxy[:, 0] / W * 2 - 1, pxy[:, 1] / H * 2 - 1], -1)
+        src = torch.zeros_like(rt_[:, :1])
+        if args.tl_dis and dis is not None and dis.shape == src.shape: src = F.max_pool2d(dis, 3, 1, 1)
+        if args.tl_ref > 0 and rprev is not None and rprev.shape == rt_.shape:
+            dr = F.avg_pool2d((rt_ - F.grid_sample(rprev, g, mode='bilinear', padding_mode='border', align_corners=False)).mean(1, keepdim=True), 5, 1, 2, count_include_pad=False).abs()
+            src = torch.maximum(src, ((dr - args.tl_ref) / args.tl_ref).clamp(0, 1))
+        if trail is not None and trail.shape == src.shape:
+            src = torch.maximum(src, F.grid_sample(trail, g, mode='bilinear', padding_mode='zeros', align_corners=False) * args.tl_decay)
+        return src, rt_
 
 
 def halo_loss(a, b, thr):
@@ -563,7 +706,7 @@ if args.eval_only:
     evaluate(); raise SystemExit
 GRAPH_NAMES = ('loss', 'l', 'y', 'X', 'e', 'eprev', 'prev', 'ehist', 'hprev', 'st', 'st0', 'tgt', 'cat', 'ref', 'jit', 'y0', 'a', 'b', 'd',
                'es', 'et', 'mm', 'gl_', 'ha_', 'hb_', 'fl_', 'po_', 'se_', 'bp_', 'qt_', 'sp_', 'spn_', 'ff_', 'gm', 'em', 'rt', 'yt', 'rt_',
-               'r1', 'em2', 'em3', 'dx', 'dy', 'smask', 'sm', 'smp', 'cats', 'jits', 'refs')
+               'r1', 'em2', 'em3', 'dx', 'dy', 'smask', 'sm', 'smp', 'cats', 'jits', 'refs', 'mf_', 'trail', 'rprev', 'tl_', 'mk', 'el_', 'mi_', 'tw_', 'mt_', 'ml_')
 
 
 def drop_graph():
@@ -572,7 +715,7 @@ def drop_graph():
     g = globals()
     for n in GRAPH_NAMES:
         if n in g: g[n] = None
-    denoiser.AA_PEN = None; denoiser.LAST_DIS = None
+    denoiser.AA_PEN = None; denoiser.LAST_DIS = None; denoiser.LAST_PXY = None
     gc.collect(); torch.cuda.empty_cache()
 
 
@@ -580,22 +723,28 @@ net.train()
 t0 = time.time(); ema = None; skipped = 0; ooms = 0
 for it in range(start, args.steps):
     for g in opt.param_groups: g['lr'] = sched(it) * g.get('mult', 1.0)
-    cats, jits, refs, statics, dw, dh, W, cold = q.get()
+    _b = q.get(); cats, jits, refs, statics, dw, dh, W, cold = _b[:8]; mot = len(_b) > 8
     oom_ = False
     try:
         B = cats[0].shape[0]
         st = init_state(B, dw, dh, dev, args.arch != 'conv')
         use_anchor = anchor is not None and any(statics)  # every static item in the batch carries the constraint
         st0 = init_state(B, dw, dh, dev, args.arch != 'conv') if use_anchor else None
-        loss = 0; prev = None; eprev = None; ehist = []; hprev = None
+        loss = 0; prev = None; eprev = None; ehist = []; hprev = None; trail = None; rprev = None
         for t in range(len(cats)):
             cat = cats[t].to(dev, non_blocking=True); jit = jits[t].to(dev); ref = refs[t].to(dev)
+            mk = None
+            if MIRM:
+                mk = F.interpolate(cat[:, 17:18], size=(dh, dw), mode='nearest'); cat = cat[:, :17].contiguous()
+                if mk.mean() <= 0.002: mk = None
             if t < W:  # warm-up: converge the recurrent state without gradients, then train on the following window
                 with torch.no_grad():
                     _, st, _ = step_any(net, cat, jit, st, t == 0, dw, dh)
                     if use_anchor: _, st0, _ = step_any(anchor, cat, jit, st0, t == 0, dw, dh)
+                if args.tlw > 0: trail, rprev = trail_step(trail, rprev, ref, t)
                 continue
             y, st, X = step_any(net, cat, jit, st, t == 0, dw, dh)
+            if args.tlw > 0: trail, rprev = trail_step(trail, rprev, ref, t)
             tgt = torch.log1p(ref)
             l = (y - tgt).abs().mean() + 0.5 * (tm(torch.expm1(y.clamp(max=12))) - tm(ref)).abs().mean()
             if denoiser.HGATE and args.hgw > 0:
@@ -629,8 +778,22 @@ for it in range(start, args.steps):
             if args.gmw > 0 and t > 0:  # v17: low-passed signed error in the ghost mask (translucent trails = coherent lag bias, not noise)
                 gl_ = (F.avg_pool2d(e, 9, 1, 4, count_include_pad=False).abs().mean(1, keepdim=True) * ghost_mask(X, ref)).mean()
                 l = l + args.gmw * gl_; _mon['gl'] = _mon.get('gl', 0.0) + gl_.item(); _mon['ngl'] = _mon.get('ngl', 0) + 1
+            if args.tlw > 0 and trail is not None and trail.shape[-2:] == e.shape[-2:]:
+                tl_ = (F.avg_pool2d(e, args.tl_k, 1, args.tl_k // 2, count_include_pad=False).abs().mean(1, keepdim=True) * trail).sum() / (trail.sum() + args.tl_floor * trail.numel())
+                l = l + args.tlw * tl_; _mon['tl'] = _mon.get('tl', 0.0) + tl_.item(); _mon['tlc'] = _mon.get('tlc', 0.0) + trail.mean().item(); _mon['ntl'] = _mon.get('ntl', 0) + 1
+            if args.mirw > 0 and mk is not None:  # v30m5: PSR-mirror pixels (reflections smeared along the motion)
+                el_ = F.avg_pool2d(e, 9, 1, 4, count_include_pad=False).abs().mean(1, keepdim=True)
+                mi_ = ((e.abs().mean(1, keepdim=True) + el_) * mk).sum() / mk.sum()
+                l = l + args.mirw * mi_; _mon['mi'] = _mon.get('mi', 0.0) + mi_.item(); _mon['mic'] = _mon.get('mic', 0.0) + mk.mean().item(); _mon['nmi'] = _mon.get('nmi', 0) + 1
+            if args.mir_tl > 0 and mk is not None and trail is not None and trail.shape[-2:] == e.shape[-2:]:
+                tw_ = trail * mk
+                mt_ = (F.avg_pool2d(e, args.tl_k, 1, args.tl_k // 2, count_include_pad=False).abs().mean(1, keepdim=True) * tw_).sum() / (tw_.sum() + args.tl_floor * mk.sum())
+                l = l + args.mir_tl * mt_; _mon['mt'] = _mon.get('mt', 0.0) + mt_.item(); _mon['nmt'] = _mon.get('nmt', 0) + 1
             if args.gw > 0:
-                l = l + args.gw * (args.gw_cold if cold and t < 4 else 1.0) * grad_loss(tm(torch.expm1(y.clamp(max=12))), tm(ref))
+                l = l + args.gw * (args.gw_cold if cold and t < 4 else args.gw_mot if mot else 1.0) * grad_loss(tm(torch.expm1(y.clamp(max=12))), tm(ref))
+            if args.mlw > 0 and mot:  # v30m6: low-passed signed error on every pixel of a moving-camera frame (lag / smear bias, not noise)
+                ml_ = sum(F.avg_pool2d(e, k, 1, k // 2, count_include_pad=False).abs().mean() for k in (5, 9)) * 0.5
+                l = l + args.mlw * ml_; _mon['ml'] = _mon.get('ml', 0.0) + ml_.item(); _mon['nml'] = _mon.get('nml', 0) + 1
             if args.ew > 0:  # extra L1 on (dilated) reference edges: boundaries are a tiny fraction of pixels in the mean loss
                 rt = tm(ref).mean(1, keepdim=True)
                 gm = F.pad((rt[..., :, 1:] - rt[..., :, :-1]).abs(), (0, 1)) + F.pad((rt[..., 1:, :] - rt[..., :-1, :]).abs(), (0, 0, 0, 1))
@@ -650,6 +813,9 @@ for it in range(start, args.steps):
                 l = l + args.cl2 * ((e * e).mean(1, keepdim=True) * em3).sum() / em3.sum().clamp(min=1)
             if args.aaw > 0 and denoiser.AA_PEN is not None:
                 l = l + args.aaw * denoiser.AA_PEN
+            if args.mfw > 0 and eprev is not None and t >= args.mf_t0 and denoiser.LAST_PXY is not None and denoiser.LAST_PXY.shape[0] == e.shape[0]:
+                mf_ = motion_flicker_loss(e, eprev, denoiser.LAST_PXY, denoiser.LAST_DIS)
+                l = l + args.mfw * mf_; _mon['mf'] = _mon.get('mf', 0.0) + mf_.item(); _mon['nmf'] = _mon.get('nmf', 0) + 1
             l = l + coherence_loss(e, eprev); eprev = e
             if args.lfw > 0: l = l + args.lfw * wide_lf_loss(e)
             if args.halw > 0:  # v12: the wide dim plate a rejected firefly is smeared into
@@ -708,6 +874,9 @@ for it in range(start, args.steps):
             if ooms > 250: raise SystemExit('too many CUDA OOMs')
         else:
             gn = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0); _mon['gn'] = _mon.get('gn', 0.0) + float(gn); _mon['ngn'] = _mon.get('ngn', 0) + 1
+            if args.ds_hist and args.ds_row_mult != 1.0:  # boost only the two new rows AFTER global clipping; the v30 backbone's update is unchanged
+                _c = net.convs[-1]; _d0 = denoiser.ds_e0(net.afk)
+                _c.weight.grad[_d0:].mul_(args.ds_row_mult); _c.bias.grad[_d0:].mul_(args.ds_row_mult)
     if oom_: pass
     elif not torch.isfinite(loss) or not torch.isfinite(gn):  # one non-finite batch would poison the weights (and Adam moments) for good
         skipped += 1; opt.zero_grad(set_to_none=True)
@@ -717,13 +886,14 @@ for it in range(start, args.steps):
         opt.step()
         ema = loss.item() if ema is None else 0.98 * ema + 0.02 * loss.item()
     if (it + 1) % args.log_every == 0:
-        print(f'step {it+1}/{args.steps} loss {ema if ema is not None else float("nan"):.4f} lr {sched(it):.2e} {time.time()-t0:.0f}s peak {torch.cuda.max_memory_allocated()/2**30:.1f}GiB retries {torch.cuda.memory_stats().get("num_alloc_retries", 0)}' + (f' ff {_mon.get("ff", 0) / max(_mon.get("nff", 0), 1):.5f} bp {_mon.get("bp", 0) / max(_mon.get("nbp", 0), 1):.5f}' if args.ffw > 0 or args.bpw > 0 else '') + (f' sp {_mon.get("sp", 0) / max(_mon.get("nsp", 0), 1):.4f} spn {_mon.get("spn", 0) / max(_mon.get("nsp", 0), 1):.1f}' if args.spw > 0 else '') + (f' ha {_mon.get("ha", 0) / max(_mon.get("nha", 0), 1):.5f} han {_mon.get("han", 0) / max(_mon.get("nha", 0), 1):.1f}' if args.halw > 0 else '') + (f' qt {_mon.get("qt", 0) / max(_mon.get("nqt", 0), 1):.5f}' if args.qtw > 0 else '') + (f' se {_mon.get("se", 0) / max(_mon.get("nse", 0), 1):.4f} dc {_mon.get("dc", 0) / max(_mon.get("ndc", 0), 1) * 1e3:+.2f}e-3' if args.sew > 0 else '') + (f' pop {_mon.get("po", 0) / max(_mon.get("npo", 0), 1):.4f}' if args.popw > 0 else '') + (f' gl {_mon.get("gl", 0) / max(_mon.get("ngl", 0), 1) * 1e3:.3f}e-3' if args.gmw > 0 else '') + f' gn {_mon.get("gn", 0) / max(_mon.get("ngn", 0), 1):.2f}' + (f' hg {_mon.get("hg", 0) / max(_mon.get("ngh", 0), 1):.4f} max {_mon.get("hgm", 0):.3f} f50 {_mon.get("hgf", 0) / max(_mon.get("nghf", 0), 1):.5f} ga {net.ga[0]:+.4f} {net.ga[1]:+.4f} {net.ga[2]:+.4f} {net.ga[3]:+.4f}' if args.hgate else '') + (f' beta {F.softplus(net.tp[0]).item():.2f} tau {net.tp[1].item():.2f}' if getattr(net, 'tp', None) is not None else ''), flush=True); _mon.clear()
+        print(f'step {it+1}/{args.steps} loss {ema if ema is not None else float("nan"):.4f} lr {sched(it):.2e} {time.time()-t0:.0f}s peak {torch.cuda.max_memory_allocated()/2**30:.1f}GiB retries {torch.cuda.memory_stats().get("num_alloc_retries", 0)}' + (f' ff {_mon.get("ff", 0) / max(_mon.get("nff", 0), 1):.5f} bp {_mon.get("bp", 0) / max(_mon.get("nbp", 0), 1):.5f}' if args.ffw > 0 or args.bpw > 0 else '') + (f' sp {_mon.get("sp", 0) / max(_mon.get("nsp", 0), 1):.4f} spn {_mon.get("spn", 0) / max(_mon.get("nsp", 0), 1):.1f}' if args.spw > 0 else '') + (f' ha {_mon.get("ha", 0) / max(_mon.get("nha", 0), 1):.5f} han {_mon.get("han", 0) / max(_mon.get("nha", 0), 1):.1f}' if args.halw > 0 else '') + (f' qt {_mon.get("qt", 0) / max(_mon.get("nqt", 0), 1):.5f}' if args.qtw > 0 else '') + (f' se {_mon.get("se", 0) / max(_mon.get("nse", 0), 1):.4f} dc {_mon.get("dc", 0) / max(_mon.get("ndc", 0), 1) * 1e3:+.2f}e-3' if args.sew > 0 else '') + (f' pop {_mon.get("po", 0) / max(_mon.get("npo", 0), 1):.4f}' if args.popw > 0 else '') + (f' gl {_mon.get("gl", 0) / max(_mon.get("ngl", 0), 1) * 1e3:.3f}e-3' if args.gmw > 0 else '') + (f' mf {_mon.get("mf", 0) / max(_mon.get("nmf", 0), 1) * 1e3:.3f}e-3' if args.mfw > 0 else '') + (f' tl {_mon.get("tl", 0) / max(_mon.get("ntl", 0), 1) * 1e3:.3f}e-3 cov {_mon.get("tlc", 0) / max(_mon.get("ntl", 0), 1) * 100:.1f}%' if args.tlw > 0 else '') + (f' mi {_mon.get("mi", 0) / max(_mon.get("nmi", 0), 1) * 1e3:.2f}e-3 n {_mon.get("nmi", 0)} cov {_mon.get("mic", 0) / max(_mon.get("nmi", 0), 1) * 100:.1f}%' if args.mirw > 0 else '') + (f' mt {_mon.get("mt", 0) / max(_mon.get("nmt", 0), 1) * 1e3:.2f}e-3' if args.mir_tl > 0 else '') + (f' ml {_mon.get("ml", 0) / max(_mon.get("nml", 0), 1) * 1e3:.2f}e-3 n {_mon.get("nml", 0)}' if args.mlw > 0 else '') + f' gn {_mon.get("gn", 0) / max(_mon.get("ngn", 0), 1):.2f}' + (f' hg {_mon.get("hg", 0) / max(_mon.get("ngh", 0), 1):.4f} max {_mon.get("hgm", 0):.3f} f50 {_mon.get("hgf", 0) / max(_mon.get("nghf", 0), 1):.5f} ga {net.ga[0]:+.4f} {net.ga[1]:+.4f} {net.ga[2]:+.4f} {net.ga[3]:+.4f}' if args.hgate else '') + (f' beta {F.softplus(net.tp[0]).item():.2f} tau {net.tp[1].item():.2f}' if getattr(net, 'tp', None) is not None else ''), flush=True); _mon.clear()
     if args.save_every and (it + 1) % args.save_every == 0 and (it + 1) % args.eval_every != 0 and it + 1 != args.steps:
         torch.save({'net': net.state_dict(), 'opt': opt.state_dict(), 'step': it + 1}, args.ckpt)
     if (it + 1) % args.eval_every == 0 or it + 1 == args.steps:
         torch.save({'net': net.state_dict(), 'opt': opt.state_dict(), 'step': it + 1}, args.ckpt)
         if it + 1 < args.steps: shutil.copyfile(args.ckpt, args.ckpt.replace('.pt', f'_s{it+1}.pt'))
         export_fn(net, args.out)
+        if it + 1 < args.steps: shutil.copyfile(args.out, args.out.replace('.bin', f'_s{it+1}.bin'))
         print('eval @', it + 1, flush=True); evaluate()
     if args.run_until and it + 1 >= args.run_until:
         torch.save({'net': net.state_dict(), 'opt': opt.state_dict(), 'step': it + 1}, args.ckpt)

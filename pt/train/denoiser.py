@@ -20,8 +20,24 @@ if torch.cuda.is_available():
 
 FIX = 0  # inference-time history fixes (mirrors DnPrep p27): bit0 = 4-tap same-surface history, bit1 = speed-adaptive history clip
 LAST_DIS = None
+LAST_PXY = None
+PREP_HD = None  # v42ds: warped diffuse component derived from total - specular history
+PREP_HS = None  # v42ds: independently warped specular history
+PREP_HF = None  # v60: display-res reprojected fast history (set by prep when V60)
 IN_CLAMP = None  # cap each (1-spp) input sample's max channel, like the renderer's clampMax (tfsr: 16 = the reference cap)
 LEGACY = False  # True (+ zero wsd/wsn/wtd/wtn/wtv) reproduces the v3 transformer: no Catmull-Rom, no geometry gating
+# v34: internal temporal variance of the denoised input, accumulated and estimated inside the denoiser (mirrors dn.hlsl
+# DnPrep + DnVar). Appended as 4 extra channels at the END of X, i.e. stem in 32 -> 36; nothing new is read from the
+# renderer. Constants must stay in sync with dn.hlsl (VAR_NMAX / VAR_MU0 / VAR_K0 / VAR_K1 / VAR_K2).
+V34 = False
+V35 = False  # variance plane also on the display branch (a-trous level weights see convergence directly)
+VAR_NMAX = 32.0
+VAR_MU0 = 0.05
+VAR_K0 = 2.0
+VAR_K1 = 0.2857
+VAR_K2 = 0.5
+LAST_VST = None
+LAST_VF = None  # v35: the render-res uncertainty feature (XR 32:36) the affinity head consumes; kept for probes
 # (cin, cout, stride) - mirrors dn.hlsl / main.cpp layer table
 LAYERS = [(24, 16, 1), (16, 32, 2), (32, 32, 1), (32, 48, 2), (48, 48, 1), (80, 32, 1), (48, 16, 1), (16, 4, 1)]
 
@@ -70,6 +86,12 @@ class Seq:
         cat = np.ascontiguousarray(cat.T.reshape(17, rh, rw))
         return jit, cat
 
+    def mirror(self, f):
+        # PSR-mirror pixels (render res): dumps since v30m5 write diffuse alpha 0 there (older dumps: alpha 255 -> all zero)
+        n = self.n
+        a = np.fromfile(self.path, dtype=np.uint8, count=n * 4, offset=24 + f * self.fsz + 8 + n * 8)[3::4]
+        return (a < 128).astype(np.float32).reshape(self.rh, self.rw)
+
     def ref(self, f):
         if self.ref_fixed is not None: return self.ref_fixed
         f = min(f, self.ref_frames - 1)
@@ -113,7 +135,82 @@ def med5c(x):
     return torch.gather(u, 4, k).squeeze(-1)
 
 
-def prep(cat, jit, hist, guide, reset, dw, dh, feat=None, rmode=False, hard_last=False):
+def _v34_feat(*a, **k):
+    # the moment state is a hand-computed statistic like the v22 persistence map, so it is built outside the graph:
+    # the network gets it as an input plane, it does not need to be differentiable
+    with torch.no_grad():
+        return _v34_core(*a, **k)
+
+
+def _v34_core(col, cat, guide, px, py, nrm, depth, ez, vst, reset, rw, dw, rh, dh):
+    """Temporal variance feature (mirrors dn.hlsl DnPrep's moment state + DnVar).
+
+    Moments of log-luma are accumulated with an SVGF weight alpha = max(1/len, 1/32) from 4 bilinear taps that pass the
+    depth/normal test (3x3 fallback when the footprint is rejected), len capped at 32. The variance handed to the network
+    is the variance of the temporal mean once len >= 4; below that a 3x3 filtered version of the same moments (SVGF
+    VarianceEstimation) stands in, scaled by 4/len, so a pixel with one sample never claims to be converged.
+    """
+    global LAST_VST
+    B = col.shape[0]
+    LW = col.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+    lm = torch.log1p((col * LW).sum(1, keepdim=True))
+    mom = torch.cat([lm, lm * lm], 1); ln_ = torch.ones_like(lm)
+    if vst is not None and not reset:
+        vs = vst[:, 0:2].reshape(B, 2, -1); vl = vst[:, 2:3].reshape(B, 1, -1)
+        psx = px * rw / dw; psy = py * rh / dh
+        sx = torch.floor(psx - 0.5); sy = torch.floor(psy - 0.5)
+        fx = (psx - 0.5 - sx).unsqueeze(1); fy = (psy - 0.5 - sy).unsqueeze(1)
+        ix0 = sx.clamp(0, rw - 1).long(); ix1 = (sx + 1).clamp(0, rw - 1).long()
+        iy0 = sy.clamp(0, rh - 1).long(); iy1 = (sy + 1).clamp(0, rh - 1).long()
+        gf = guide.reshape(B, 4, -1)
+        si = [iy0 * rw + ix0, iy0 * rw + ix1, iy1 * rw + ix0, iy1 * rw + ix1]
+        gi = [iy0 * dw + ix0, iy0 * dw + ix1, iy1 * dw + ix0, iy1 * dw + ix1]
+        ws = [(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy]
+        hm = 0; hl = 0; sw = 0
+        for w, s_, g_ in zip(ws, si, gi):
+            gk = _gather(gf, g_)
+            dm = ((gk[:, 0:1] - ez).abs() / ez.clamp(min=0.05) * 20.0).clamp(0, 1)
+            nm_ = ((1.0 - (gk[:, 1:4] * nrm).sum(1, keepdim=True)) * 4.0).clamp(0, 1)
+            lq = _gather(vl, s_)
+            v = w * (1 - dm) * (1 - nm_) * (lq > 0.5).float()
+            hm = hm + v * _gather(vs, s_); hl = hl + v * lq; sw = sw + v
+        cx = torch.floor(psx).clamp(0, rw - 1).long(); cy = torch.floor(psy).clamp(0, rh - 1).long()
+        nm3 = 0; nl3 = 0; ns3 = 0
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                s_ = (cy + dy).clamp(0, rh - 1) * rw + (cx + dx).clamp(0, rw - 1)
+                g_ = (cy + dy).clamp(0, rh - 1) * dw + (cx + dx).clamp(0, rw - 1)
+                gk = _gather(gf, g_)
+                dm = ((gk[:, 0:1] - ez).abs() / ez.clamp(min=0.05) * 20.0).clamp(0, 1)
+                nm_ = ((1.0 - (gk[:, 1:4] * nrm).sum(1, keepdim=True)) * 4.0).clamp(0, 1)
+                lq = _gather(vl, s_)
+                v = (1 - dm) * (1 - nm_) * (lq > 0.5).float()
+                nm3 = nm3 + v * _gather(vs, s_); nl3 = nl3 + v * lq; ns3 = ns3 + v
+        bl = (sw > 0.05).float(); nb = (ns3 > 0.05).float() * (1 - bl)
+        den = (sw + ns3).clamp(min=1e-6)
+        acc_m = (hm + nm3) / den; acc_l = (hl + nl3) / den
+        got = (bl + nb > 0.5).float()
+        ln_ = got * (acc_l.clamp(min=1.0, max=VAR_NMAX - 1.0) + 1.0) + (1 - got)
+        am = (1.0 / ln_.clamp(min=1.0)).clamp(min=1.0 / VAR_NMAX)
+        mom = got * (mom * am + acc_m * (1 - am)) + (1 - got) * mom
+    var_t = (mom[:, 1:2] - mom[:, 0:1] * mom[:, 0:1]).clamp(min=0) / ln_
+    km = mom.new_tensor([[0.5, 1.0, 0.5], [1.0, 2.0, 1.0], [0.5, 1.0, 0.5]]).view(1, 1, 3, 3) / 8.0
+    momf = F.conv2d(F.pad(mom, (1, 1, 1, 1), mode='replicate'), km.expand(2, 1, 3, 3), groups=2)
+    var_s = (momf[:, 1:2] - momf[:, 0:1] * momf[:, 0:1]).clamp(min=0) * 4.0 / ln_.clamp(min=1.0)
+    var = torch.where(ln_ >= 4.0, var_t, var_s)
+    sd = var.clamp(min=0).sqrt()
+    unc = sd / mom[:, 0:1].abs().clamp(min=VAR_MU0)
+    LAST_VST = torch.cat([mom, ln_], 1).detach()
+    out = torch.cat([torch.log1p(unc * VAR_K0), torch.log1p(ln_) * VAR_K1, sd * VAR_K2, torch.zeros_like(unc)], 1)
+    if os.environ.get('PT_V34_DBG') and not getattr(_v34_core, 'shown', False):
+        _v34_core.shown = True
+        print('v34 feat: nan %d inf %d | unc p50 %.3f p99 %.3f max %.3f | len p50 %.1f | sd p50 %.4f p99 %.4f'
+              % (int(torch.isnan(out).sum()), int(torch.isinf(out).sum()), float(unc.median()), float(unc.flatten()[::7].quantile(0.99)), float(unc.max()),
+                 float(ln_.median()), float(sd.median()), float(sd.flatten()[::7].quantile(0.99))), flush=True)
+    return out
+
+
+def prep(cat, jit, hist, guide, reset, dw, dh, feat=None, rmode=False, hard_last=False, vst=None, vfeat=False, hist_s=None, hist_f=None):
     # rmode (transformer-SR): one output per render pixel at its own jittered sample position instead of one per display pixel
     B, _, rh, rw = cat.shape
     dev = cat.device
@@ -155,12 +252,38 @@ def prep(cat, jit, hist, guide, reset, dw, dh, feat=None, rmode=False, hard_last
             h = checkpoint(_cr_hist, hist, fx, fy, frx, fry, use_reentrant=False)
         else:
             h = _cr_hist(hist, fx, fy, frx, fry)
+    hs = None
+    if hist_s is not None:  # v42ds: same motion / geometry, but an independent specular history sample
+        sf = hist_s.reshape(B, 3, -1)
+        s00 = _gather(sf, ay * dw + ax); s10 = _gather(sf, ay * dw + bx)
+        s01 = _gather(sf, by * dw + ax); s11 = _gather(sf, by * dw + bx)
+        hs = (s00 * (1 - frx) + s10 * frx) * (1 - fry) + (s01 * (1 - frx) + s11 * frx) * fry
+        if feat is not None and not LEGACY:
+            if hist_s.requires_grad:
+                from torch.utils.checkpoint import checkpoint
+                hs = checkpoint(_cr_hist, hist_s, fx, fy, frx, fry, use_reentrant=False)
+            else:
+                hs = _cr_hist(hist_s, fx, fy, frx, fry)
+    hfr = None
+    if hist_f is not None:  # v60: the fast history follows the same motion and the same resampling as the slow one
+        if feat is not None and not LEGACY:
+            if hist_f.requires_grad:
+                from torch.utils.checkpoint import checkpoint
+                hfr = checkpoint(_cr_hist, hist_f, fx, fy, frx, fry, use_reentrant=False)
+            else:
+                hfr = _cr_hist(hist_f, fx, fy, frx, fry)
+        else:
+            ff = hist_f.reshape(B, 3, -1)
+            hfr = (_gather(ff, ay * dw + ax) * (1 - frx) + _gather(ff, ay * dw + bx) * frx) * (1 - fry) + \
+                  (_gather(ff, by * dw + ax) * (1 - frx) + _gather(ff, by * dw + bx) * frx) * fry
     gx = torch.floor(px).clamp(0, dw - 1).long(); gy = torch.floor(py).clamp(0, dh - 1).long()
     gv = _gather(guide.reshape(B, 4, -1), gy * dw + gx)
     dmis = ((gv[:, 0:1] - ez).abs() / ez.clamp(min=0.05) * 20.0).clamp(0, 1)
     nmis = ((1.0 - (gv[:, 1:4] * nrm).sum(1, keepdim=True)) * 4.0).clamp(0, 1)
-    global LAST_DIS
-    if not rmode: LAST_DIS = ((inb < 0.5) | (dmis > 0.5) | (nmis > 0.5)).float()  # legacy single-tap disocclusion mask (keeps eval metrics comparable across FIX)
+    global LAST_DIS, LAST_PXY
+    if not rmode:
+        LAST_DIS = ((inb < 0.5) | (dmis > 0.5) | (nmis > 0.5)).float()  # legacy single-tap disocclusion mask (keeps eval metrics comparable across FIX)
+        LAST_PXY = torch.stack([px, py], 1)  # v30m: display-res position of each pixel in the previous frame (motion loss / metric)
     if FIX & 1:  # 4-tap same-surface history resampling (mirrors dn.hlsl DnPrep)
         gf = guide.reshape(B, 4, -1)
         taps = [(ay * dw + ax, (1 - frx) * (1 - fry), h00), (ay * dw + bx, frx * (1 - fry), h10),
@@ -198,16 +321,39 @@ def prep(cat, jit, hist, guide, reset, dw, dh, feat=None, rmode=False, hard_last
         fw = fw * (inb * (1 - dmis) * (1 - nmis))  # drop recurrent features that were warped from a different surface (disocclusion)
     if reset:
         h = cur; inb = torch.zeros_like(inb); dmis = torch.ones_like(dmis); nmis = torch.ones_like(nmis); fw = torch.zeros_like(fw)
+        if hs is not None: hs = torch.zeros_like(hs)
+    if hs is not None:
+        global PREP_HD, PREP_HS
+        PREP_HS = hs
+        PREP_HD = torch.log1p((torch.expm1(h) - torch.expm1(hs)).clamp(min=0))  # total - specular, linear radiance
+    chg = None
+    if hfr is not None:
+        if reset: hfr = cur
+        if not rmode:
+            global PREP_HF
+            PREP_HF = hfr
+        # change features, zero where the history is not from this surface: the lag of the slow history behind the fast one,
+        # and how far the current sample sits from the fast history (persistent = real change, alternating = noise)
+        vm = inb * (1 - dmis) * (1 - nmis)
+        lw = cur.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+        chg = torch.cat([(hfr - h) * vm, ((cur - hfr) * lw).sum(1, keepdim=True) * vm], 1)
     mvm = (torch.sqrt((mv[:, 0] * dw / rw) ** 2 + (mv[:, 1] * dh / rh) ** 2) / 8.0).clamp(0, 1).unsqueeze(1)
     o = torch.stack([ox * 2.0, oy * 2.0], 1)
     sc = torch.full_like(inb, rw / dw)
+    # v34: the moment state lives at render resolution, so only the render-res (rmode) input grows the 9th plane; the
+    # display-res input that feeds the decoder's first concat keeps its v30 width, which is what main.cpp layout() expects
     X = torch.cat([cur, h, nrm, rough, depth.clamp(max=100.0) * 0.1, dif, spc, inb, dmis, nmis, o, mvm, sc], 1)
     if feat is None:
         return X
     # v2: append the warped recurrent features and return the reprojected display position (for temporal token attention)
+    X = torch.cat([X, fw], 1)
+    if chg is not None: X = torch.cat([X, chg], 1)  # v60: channels 32..35 of both the render- and display-res inputs
+    if V34 and rmode:
+        VF = _v34_feat(col, cat, guide, px, py, nrm, depth, ez, vst, reset, rw, dw, rh, dh) if vfeat else X.new_zeros(B, 4, rh, rw)
+        X = torch.cat([X, VF], 1)
     if rmode:
-        return torch.cat([X, fw], 1), mv, inb, ez
-    return torch.cat([X, fw], 1), torch.stack([px, py], 1), inb, ez
+        return X, mv, inb, ez
+    return X, torch.stack([px, py], 1), inb, ez
 
 
 def _cr_hist(hist, fx, fy, frx, fry):
@@ -461,6 +607,8 @@ class TNet(nn.Module):
 
 def init_state(B, dw, dh, dev, tf):
     st = {'hist': torch.zeros(B, 3, dh, dw, device=dev), 'guide': torch.zeros(B, 4, dh, dw, device=dev)}
+    if DS_HIST: st['hist_s'] = torch.zeros(B, 3, dh, dw, device=dev)  # v42ds: specular log-radiance; diffuse = total - specular
+    if V60: st['hist_f'] = torch.zeros(B, 3, dh, dw, device=dev)  # v60: fast (short-memory) log-radiance history
     if tf:
         st['feat'] = torch.zeros(B, TFEAT, dh, dw, device=dev); st['toks'] = None; st['tgeo'] = None
     if MED_CAND: st['pm'] = torch.zeros(B, 1, dh, dw, device=dev)  # v22 persistence of the history anomaly
@@ -514,10 +662,21 @@ def _conv_blob(conv):
     return [w.numpy().reshape(-1), b.numpy().reshape(-1)]
 
 
+def v60_merged_convs(net):
+    # v60 export view: the separate zero-initialized modules folded back into ordinary conv blobs in input / output order
+    # (stem 36 inputs = prep X + change features, c9 52 = ud + XD + change features, head 65 rows -> padded to 68)
+    from types import SimpleNamespace as NS
+    cs = list(net.convs); n = len(cs) - 1
+    cs[0] = NS(weight=torch.cat([cs[0].weight, net.v60r.weight], 1), bias=cs[0].bias)
+    cs[9] = NS(weight=torch.cat([cs[9].weight, net.v60d.weight], 1), bias=cs[9].bias)
+    cs[n] = NS(weight=torch.cat([cs[n].weight, net.v60h.weight], 0), bias=torch.cat([cs[n].bias, net.v60h.bias], 0))
+    return cs
+
+
 def export_tf(net, path):
     f = lambda t: t.detach().cpu().float().numpy().reshape(-1)
     parts = []
-    for i, conv in enumerate(net.convs):
+    for i, conv in enumerate(v60_merged_convs(net) if getattr(net, 'v60', False) else net.convs):
         if MED_CAND and getattr(net, 'mb', None) is not None and i == len(net.convs) - 1 and not MED_MB_SEP:  # v20: bake mb into the logit bias
             b = conv.bias.detach().clone(); b[med_e0(net.afk)] += net.mb.detach()
             w = conv.weight.detach().cpu().float(); co, ci = w.shape[:2]
@@ -627,6 +786,8 @@ est_base = lambda afk: SOUT_A if afk else 24  # --est channels start after the a
 # detail sharp; the choice is supervised by the reference). Its weight logit is the first free display-head channel after the
 # aa kernel logits (61 with --afk --est --aa), still inside the 64-channel float4 padding, so the .bin layout is unchanged.
 MED_CAND = False
+STP_CAND = False  # v40: two spatial-top-up candidates (edge-stopped average of the accumulation at radius 2 and 4)
+STP_MB0 = -6.0    # v40: initial global logit of those candidates relative to the history (-4 = 1.8% share, the mixture learns to raise it)
 MED_MB0 = -1.0  # v20: initial global offset of the median logit relative to the history logit (e^-1 = median gets 37% of it)
 # v22 persistence gate (mirrors dn.hlsl PERS_*): a firefly that has entered the history stays at the same place for many frames,
 # grain and real structure do not, so the rise-limited running min of |hist - med5(hist)| separates them.
@@ -638,6 +799,78 @@ PERS_G0 = 5.0      # initial logit gain of the persistence feature (learned as n
 SUP_T = 0.10       # v23: current-frame support needed before the median candidate is vetoed (mirrors dn.hlsl SUP_T)
 MED_MB_SEP = True  # v25: mb stays a separate constant (baked into dn.hlsl MED_MB) instead of the row bias, so torch.relu(row)
                    #     is a pure "add more openness" term and cannot destroy the global operating point
+# v30m: exact mirror of the deployed dn.hlsl DnFinalSR10 median logit (off = the v24-era training logit out3 + mb + relu(row)).
+# Shader: out3 + MED_MB + PERS_G * clamp(pm / PERS_S, 0, 4) * (1 - sup) * isoGate * extGate + relu(row), with pm carried along
+# the motion (nearest tap) by DnPrep. Needed so that a fine-tune of v30 trains the network the runtime actually runs.
+SH_MED = False
+SH_MED_MB = -5.1
+SH_PERS_G = 4.6254
+# v42ds: total + specular recurrent state (diffuse is derived as total - specular in linear radiance).
+# Two previously unused float4-padding rows of the v30 display head learn (62) the current specular
+# decomposition residual and (63) the diffuse/specular history-logit offset. The .bin layout is unchanged.
+DS_HIST = False
+DS_SPEC_ONLY = False  # v42ds2: leave diffuse at the shared v30 weights; the new row adjusts specular history only
+DS_FULL = False  # v43dsf: a full independent 19-logit specular head, not just a shared-logit offset
+DS_SPLIT_BIAS = -3.0
+# v60: a second, short-memory history (fast EMA of the current-frame candidates only, so it cannot inherit the slow
+# history's lag), the history-change features it enables, and two extra KPN candidates: the fast history itself and the
+# slow history with its low-frequency lag replaced by the fast one (h + box5(hf - h)). All new weights live in separate
+# zero-initialized modules (v60r / v60d / v60h), so an m5 checkpoint loads unchanged and the step-0 function equals m5.
+V60 = False
+V60_NIN = 4                 # change features appended to both prep outputs: (fast - slow history) rgb, luma(current - fast history)
+V60_MB0 = -6.0              # initial logit of both new candidates relative to the history logit (e^-6: function-preserving start)
+V60_B0 = math.log(3.0)      # initial fast-history blend beta = 0.75: EMA with (1 + b) / (1 - b) = 7 effective frames
+V60_BOX = 5                 # footprint of the low-frequency lag correction of the rectified candidate (display px)
+
+
+def set_v60(on):
+    global V60
+    V60 = bool(on)
+    return V60
+
+
+def sh_med_gate(h0, ex, pm):
+    # the hand-built part of the dn.hlsl median logit (no gradient): PERS_G * pers * (1 - sup) * isoGate * extGate
+    B, C, H, W = h0.shape
+    u = F.pad(h0, (2, 2, 2, 2), mode='replicate').unfold(2, 5, 1).unfold(3, 5, 1).reshape(B, C, H, W, 25)
+    l = (u * u.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1, 1)).sum(1)
+    k = l.argsort(-1)[..., 12:13].unsqueeze(1).expand(B, C, H, W, 1)
+    medH = torch.gather(u, 4, k).squeeze(-1)
+    dH = h0 - medH
+    dvp = dH.amax(1, keepdim=True); dvn = (-dH).amax(1, keepdim=True); dv = torch.maximum(dvp, dvn)
+    e = [x - medH for x in ex[:3]]
+    eeP = torch.stack([x.amax(1) for x in e], 0).amax(0).unsqueeze(1)
+    eeN = -torch.stack([x.amin(1) for x in e], 0).amin(0).unsqueeze(1)
+    ee = torch.where(dvp >= dvn, eeP, eeN)
+    sup = ((ee / dv.clamp(min=1e-4)).clamp(0, 1) / SUP_T).clamp(0, 1)
+    nb = torch.cat([u[..., :12], u[..., 13:]], -1)                      # 24 neighbours (centre excluded, border replicated)
+    ab = (h0.unsqueeze(-1) - nb).abs().amax(1)                            # B,H,W,24
+    strc = (ab < 0.70 * dv.squeeze(1).unsqueeze(-1)).float().sum(-1, keepdim=True).permute(0, 3, 1, 2)
+    iso = (1.0 - strc).clamp(0, 1)
+    nbMax = nb.amax(1).amax(-1).unsqueeze(1); nbMin = nb.amin(1).amin(-1).unsqueeze(1)
+    hs = h0.amax(1, keepdim=True); hm = h0.amin(1, keepdim=True)
+    ext = torch.maximum((1.0 + (hs - nbMax) / 0.02).clamp(0, 1), (1.0 + (nbMin - hm) / 0.02).clamp(0, 1))
+    return SH_PERS_G * (pm / PERS_S).clamp(0, 4) * (1 - sup) * iso * ext
+
+
+def set_stp_cand(on):
+    global STP_CAND
+    STP_CAND = bool(on)
+    return STP_CAND
+
+
+def stp_e0(afk):  # v40: first of the two spatial-top-up logits, right after the median-of-history channel
+    return est_base(afk) + 8 + AA_N + (1 if MED_CAND else 0)
+
+
+def ds_e0(afk):  # v42ds: rows 62/63 with afk+est+aa(25)+median, exactly the v30 float4 padding
+    return stp_e0(afk)
+
+
+def kpn_logit_rows(afk):
+    # v30 candidate-logit rows in display-head order; also used to initialize the independent v43 specular head.
+    e0 = est_base(afk)
+    return [3] + list(range(12, 22)) + (list(range(22, 22 + AF_LEV)) if afk else []) + [e0 + 6, e0 + 7] + ([med_e0(afk)] if MED_CAND else [])
 
 
 def set_med_cand(on):
@@ -826,10 +1059,20 @@ class TNetSR(nn.Module):
             self.dp = nn.ModuleList([nn.Conv2d(ci, co, 3, stride=s, padding=1) for ci, co, s in DEEP_LAYERS])
             with torch.no_grad(): self.dp[-1].weight.mul_(0.1); self.dp[-1].bias.zero_()
         lay = list(SLAYERS_W if wide else SLAYERS)
+        if V34: lay[0] = (lay[0][0] + 4, lay[0][1], lay[0][2])  # 9th input plane = temporal variance feature (DnVar)
         if afk: lay[-1] = (lay[-1][0], SOUT_A, 1)
         if rf: lay[-1] = (lay[-1][0], SOUT_R, 1)
-        if est: lay[-1] = (lay[-1][0], est_base(afk) + 8 + (AA_N if aa else 0) + (1 if MED_CAND else 0), 1)
+        if est: lay[-1] = (lay[-1][0], est_base(afk) + 8 + (AA_N if aa else 0) + (1 if MED_CAND else 0) + (2 if STP_CAND else 0) + ((20 if DS_FULL else 2) if DS_HIST else 0), 1)
         self.convs = nn.ModuleList([nn.Conv2d(ci, co, 3, stride=s, padding=1) for ci, co, s in lay])
+        self.v60 = V60
+        if V60:  # v60: change features into the render-res stem and the display-res decoder, 3 extra display-head rows
+            assert wide and est and not (rf or V34 or V35 or DS_HIST or STP_CAND), 'v60 extends the wide v30 (m5) graph only'
+            self.v60r = nn.Conv2d(V60_NIN, lay[0][1], 3, padding=1, bias=False)
+            self.v60d = nn.Conv2d(V60_NIN, lay[9][1], 3, padding=1, bias=False)
+            self.v60h = nn.Conv2d(lay[-1][0], 3, 3, padding=1)  # fast-history logit, rectified-history logit, fast blend beta logit
+            with torch.no_grad():
+                for m_ in (self.v60r, self.v60d, self.v60h): m_.weight.zero_()
+                self.v60h.bias.copy_(torch.tensor([V60_MB0, V60_MB0, V60_B0]))
         # v19: a0 starts so that a 2x-over-neighbourhood spike is fully replaced; ga[3] is unused (the knee is fixed)
         self.ga = (nn.Parameter(torch.tensor([0.8, 0.0, 0.0, 0.0])) if HGATE else None)  # v18: history-median gate coefficients
         # v20: the median-of-history candidate's logit is the HISTORY logit + a learned per-pixel offset from the head row + mb,
@@ -845,17 +1088,28 @@ class TNetSR(nn.Module):
             if afk: c.bias[22:22 + AF_LEV] = -2.0
             if est: e0 = est_base(afk); c.bias[e0 + 6:e0 + 8] = -3.0
             if aa: c.weight[est_base(afk) + 8:].zero_(); c.bias[est_base(afk) + 8:] = 0  # start from the bilinear prior
-            if MED_CAND: c.weight[med_e0(afk):].zero_(); c.bias[med_e0(afk):] = 0.0  # v20: the level comes from mb, the row learns the difference
+            if MED_CAND and not STP_CAND: c.weight[med_e0(afk):].zero_(); c.bias[med_e0(afk):] = 0.0
+            if STP_CAND:  # v40: start with the top-up candidates nearly off, so step 0 matches the shipped baseline
+                c.weight[stp_e0(afk):].zero_(); c.bias[stp_e0(afk):stp_e0(afk) + 2] = STP_MB0
+                if MED_CAND: c.weight[med_e0(afk):stp_e0(afk)].zero_(); c.bias[med_e0(afk):stp_e0(afk)] = 0.0  # v20: the level comes from mb, the row learns the difference
             if rf: c.weight[22:].zero_(); c.bias[22:] = 0; c.bias[RF_MIX + 1:RF_MIX + 1 + AF_LEV] = -4.0
         if rf:
             self.rfg = nn.Parameter(torch.tensor(RF_G0).log().view(3, 1).repeat(1, AF_LEV))
             self.rfb = nn.Parameter(torch.zeros(AF_LEV))
         if afk:
-            self.af = nn.ModuleList([nn.Conv2d(ci, co, 3, stride=s, padding=1) for ci, co, s in AF_LAYERS])
+            afl = list(AF_LAYERS)
+            if V35: afl[0] = (afl[0][0] + 4, afl[0][1], afl[0][2])  # v35: affinity head also sees the uncertainty plane (xr 32:36)
+            self.af = nn.ModuleList([nn.Conv2d(ci, co, 3, stride=s, padding=1) for ci, co, s in afl])
             with torch.no_grad():
                 a = self.af[-1]; a.weight.mul_(0.1); a.bias.zero_()
                 if AF_TRUST: a.weight[18:].zero_()  # trust logit starts constant (uniform trust = the unweighted filter)
             if AF_TPL is not None: self.tp = nn.Parameter(torch.tensor([math.log(math.expm1(AF_TPL[0])), AF_TPL[1]]))
+        if DS_FULL:
+            # Function-preserving warm start: the independent specular logits begin as an exact copy of v30's rows.
+            with torch.no_grad():
+                c = self.convs[-1]; d0 = ds_e0(afk)
+                for j, r in enumerate(kpn_logit_rows(afk)):
+                    c.weight[d0 + 1 + j].copy_(c.weight[r]); c.bias[d0 + 1 + j].copy_(c.bias[r])
 
     def afk_from(self, sd):
         # warm start from a (wide) TNetSR checkpoint: everything copied, the display head widened 24 -> 28 with the new
@@ -910,7 +1164,8 @@ class TNetSR(nn.Module):
 
     def _enc(self, xr):
         c = self.convs
-        e0 = F.relu(c[1](F.relu(c[0](xr))))
+        s0 = c[0](xr[:, :-V60_NIN]) + self.v60r(xr[:, -V60_NIN:]) if self.v60 else c[0](xr)
+        e0 = F.relu(c[1](F.relu(s0)))
         d1 = F.relu(c[2](e0))
         t0 = c[3](d1)
         g = F.relu(c[5](F.relu(c[4](t0))))
@@ -925,12 +1180,16 @@ class TNetSR(nn.Module):
         u1 = F.relu(c[7](torch.cat([up2(t, d1.shape[2], d1.shape[3]), d1], 1)))
         u0 = F.relu(c[8](torch.cat([up2(u1, e0.shape[2], e0.shape[3]), e0], 1)))
         ud = F.grid_sample(u0, grid, mode='bilinear', padding_mode='border', align_corners=False)
-        z = F.relu(c[9](torch.cat([ud, xd], 1)))
+        if self.v60:
+            z = F.relu(c[9](torch.cat([ud, xd[:, :-V60_NIN]], 1)) + self.v60d(xd[:, -V60_NIN:]))
+        else:
+            z = F.relu(c[9](torch.cat([ud, xd], 1)))
         if self.wide: z = F.relu(c[10](z))
+        if self.v60: return torch.cat([c[-1](z), self.v60h(z)], 1), u0
         return c[-1](z), u0
 
     def _af(self, u0, xr, nz=None):
-        return self.af[1](F.relu(self.af[0](torch.cat([u0, xr[:, 4:20]] + ([nz] if nz is not None else []), 1))))
+        return self.af[1](F.relu(self.af[0](torch.cat([u0, xr[:, 4:20]] + ([nz] if nz is not None else []) + ([xr[:, 32:36]] if V35 else []), 1))))
 
     def forward(self, xr, xd, grid, prev=None, tp=None, hv=None, geo=None, nz=None):
         from torch.utils.checkpoint import checkpoint
@@ -1004,8 +1263,9 @@ def step_sr(net, cat, jit, st, reset, dw, dh):
         global _VFIX_SEEN
         if _VFIX_SEEN < 6:
             _VFIX_SEEN += 1; print('  vfix tau %.2f : gated %.4f%% of pixels' % (AF_VFIX, 100 * _fx), flush=True)
-    XR, mvr, _, ezr = prep(cat, jit, st['hist'], st['guide'], reset, dw, dh, feat=st['feat'], rmode=True, hard_last=hl)
-    XD, _, _, _ = prep(cat, jit, st['hist'], st['guide'], reset, dw, dh, feat=st['feat'], hard_last=hl)  # last: sets LAST_DIS at display res
+    XR, mvr, _, ezr = prep(cat, jit, st['hist'], st['guide'], reset, dw, dh, feat=st['feat'], rmode=True, hard_last=hl, vst=st.get('vst'), vfeat=V34, hist_s=st.get('hist_s'), hist_f=st.get('hist_f'))
+    XD, _pxy, _, _ = prep(cat, jit, st['hist'], st['guide'], reset, dw, dh, feat=st['feat'], hard_last=hl, hist_s=st.get('hist_s'), hist_f=st.get('hist_f'))  # last: sets LAST_DIS / PREP_HD / PREP_HS / PREP_HF at display res
+    hf0 = PREP_HF if getattr(net, 'v60', False) else None
     if hl:
         cw = XD[:, 24 + TFEAT:]; XR = XR[:, :24 + TFEAT]; XD = XD[:, :24 + TFEAT]
     m = mvr[:, :, ::4, ::4]
@@ -1047,8 +1307,11 @@ def step_sr(net, cat, jit, st, reset, dw, dh):
             dvr = (dv - PERS_DZ).clamp(min=0)
             _hv = ((XD[:, 17:18] > 0.5) & (XD[:, 18:19] < 0.5) & (XD[:, 19:20] < 0.5))
             _pr = None if (reset or st.get('pm') is None) else st['pm'].to(dvr)
+            if SH_MED and _pr is not None:  # dn.hlsl DnPrep: the previous persistence is carried along the motion (nearest tap)
+                _gx = torch.floor(_pxy[:, 0]).clamp(0, dw - 1).long(); _gy = torch.floor(_pxy[:, 1]).clamp(0, dh - 1).long()
+                _pr = _gather(_pr.reshape(B, 1, -1), _gy * dw + _gx)
             pm = torch.where(_hv, dvr if _pr is None else torch.minimum(_pr + PERS_RISE, dvr), dvr)
-    def kpn(out, XD, *ex):
+    def kpn(out, XD, hd0=None, hs0=None, hf0=None, *ex):
         # the (2R+1)^2 taps / prior / kernel are built in here so that under checkpointing they are recomputed, not stored per frame
         K = None; aidx = None; pen = out.new_zeros(())
         if getattr(net, 'aa', False):
@@ -1081,52 +1344,124 @@ def step_sr(net, cat, jit, st, reset, dw, dh):
             if K is not None: alb = aa_resample((cat[:, 3:6] + cat[:, 6:9]).clamp(min=AF_ALB_MIN), aidx, K)
             e0 = est_base(net.afk)
             src += [out[:, e0:e0 + 3], torch.log1p((alb * torch.expm1(out[:, e0 + 3:e0 + 6].clamp(max=12))).clamp(min=0))]
+        n_cur = len(src)  # v60: src[1:n_cur] are the current-frame candidates (nothing derived from a history)
         if MED_CAND: src += [med5c(h0)]  # v20: the network picks between the history and its 5x5 median per pixel
-        # v23: veto the median where the current frame reproduces the history excess. A real thin / bright structure is
-        # re-confirmed by the current frame (the levels reach the same excess over the history median); a firefly frozen in the
-        # history is not. Conservative on purpose: support is the max over the 3 finest levels, and only full support vetoes.
-        pgate = net.pg * (pm / PERS_S).clamp(0, 4) if MED_CAND else None
-        if MED_CAND and ex:
+        if STP_CAND:  # v40: two spatial-top-up candidates = a bilateral average of THIS FRAME at radius 2 and 4 (mirrors dn.hlsl).
+            # Taps come from the current colour, not from the accumulated output, so the candidate is not self-referential and
+            # cannot drift; the value stays in the same radiance domain as the 9 raw candidates.
             with torch.no_grad():
-                mh = med5c(h0)
-                e0 = ex[0] - mh; e1 = ex[1] - mh; e2 = ex[2] - mh
-                eeP = torch.maximum(torch.maximum(e0.amax(1, keepdim=True), e1.amax(1, keepdim=True)), e2.amax(1, keepdim=True))
-                eeN = -torch.minimum(torch.minimum(e0.amin(1, keepdim=True), e1.amin(1, keepdim=True)), e2.amin(1, keepdim=True))
-                ee = torch.where(dvp >= dvn, eeP, eeN)  # only ask the current frame to confirm the side the history deviates to
-                sup = ((ee / dv.clamp(min=1e-4)).clamp(0, 1) / SUP_T).clamp(0, 1)
-                # v30 gates (mirror dn.hlsl): unwrap the 5x5 history neighbourhood once, then
-                #  strc    = neighbours that keep company within 0.70 dv (a corner or a thin line has them, a firefly does not)
-                #  nbMax/nbMin = neighbourhood extremes, used to keep the median off pixels merely part-way up a smooth ramp
-                hs = h0.amax(1, keepdim=True); hm = h0.amin(1, keepdim=True)
-                u = F.pad(h0, (2, 2, 2, 2), mode='replicate').unfold(2, 5, 1).unfold(3, 5, 1)  # B,C,H,W,5,5
-                ab = (h0.unsqueeze(-1).unsqueeze(-1) - u).abs().amax(1)
-                valid = torch.ones_like(ab); valid[..., 2, 2] = 0
-                strc = ((ab < 0.70 * dv.unsqueeze(-1)) & (valid > 0.5)).sum((4, 5), keepdim=False).float()
-                um = (u.amax(1, keepdim=True) * valid + (-1e9) * (1 - valid)).amax((4, 5))
-                un = (u.amin(1, keepdim=True) * valid + (1e9) * (1 - valid)).amin((4, 5))
-                isoGate = (1.0 - strc).clamp(0, 1)
-                extGate = torch.maximum((1.0 + (hs - um) / 0.02).clamp(0, 1), (1.0 + (un - hm) / 0.02).clamp(0, 1))
-            pgate = pgate * (1 - sup) * isoGate * extGate
+                rw0 = XD[:, 0:3].clamp(min=0)
+                _lw = rw0.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+                lc0 = (torch.log1p(rw0) * _lw).sum(1, keepdim=True)          # B,1,H,W
+                p4 = torch.log1p(F.pad(rw0, (4, 4, 4, 4), mode='replicate'))
+                p4l = (p4 * _lw).sum(1, keepdim=True)
+                nB, _, nH, nW = rw0.shape
+                a2 = 0.25 * rw0; w2 = lc0.new_full((nB, 1, nH, nW), 0.25)
+                a4 = 0.25 * rw0; w4 = lc0.new_full((nB, 1, nH, nW), 0.25)
+                for dy in range(-4, 5):
+                    for dx in range(-4, 5):
+                        t = p4[:, :, 4 + dy:4 + dy + nH, 4 + dx:4 + dx + nW]
+                        d = p4l[:, :, 4 + dy:4 + dy + nH, 4 + dx:4 + dx + nW] - lc0
+                        wq = torch.exp(-(d * d) / (2.0 * 0.25 * 0.25))
+                        a4 = a4 + wq * t; w4 = w4 + wq
+                        if abs(dx) <= 2 and abs(dy) <= 2:
+                            a2 = a2 + wq * t; w2 = w2 + wq
+                src += [torch.log1p(a2 / w2.clamp(min=1e-4)), torch.log1p(a4 / w4.clamp(min=1e-4))]
+        if hf0 is not None:  # v60: fast history, and the slow history with its low-frequency lag replaced by the fast one
+            hv6 = ((XD[:, 17:18] > 0.5) & (XD[:, 18:19] < 0.5) & (XD[:, 19:20] < 0.5)).float()
+            bx = lambda t: F.avg_pool2d(t, V60_BOX, 1, V60_BOX // 2)
+            src += [hf0, h0 + bx((hf0 - h0) * hv6) / bx(hv6).clamp(min=1.0 / (V60_BOX * V60_BOX))]
+        _medl = None
+        if MED_CAND:
+            _mrow = torch.relu(out[:, med_e0(net.afk):med_e0(net.afk) + 1])
+            if SH_MED:
+                with torch.no_grad(): _g = sh_med_gate(XD[:, 3:6], ex, pm) if pm is not None else 0.0
+                _medl = out[:, 3:4] + SH_MED_MB + _g + _mrow
+            else:
+                _medl = out[:, 3:4] + net.mb + _mrow
         w = torch.cat([out[:, 3:4], out[:, 12:22]] + ([out[:, 22:22 + AF_LEV]] if ex else []) + ([out[:, e0 + 6:e0 + 8]] if net.est else [])
-                      + ([out[:, 3:4] + net.mb + torch.relu(out[:, med_e0(net.afk):med_e0(net.afk) + 1]) + pgate] if MED_CAND else []), 1)
+                      + ([_medl] if MED_CAND else [])
+                      + ([out[:, stp_e0(net.afk):stp_e0(net.afk) + 2]] if STP_CAND else []), 1)
+        if STP_CAND:  # same safety envelope as dn.hlsl: each top-up logit stays within 0.30 of the best other candidate
+            w = torch.cat([w[:, :19], w[:, 19:].clamp(max=w[:, :19].max(1, keepdim=True).values + 0.30)], 1)
         if NO_SAMPLES == 'cold':  # raw samples only where the pixel has valid same-surface history (no speckle on cold / disoccluded pixels)
             hvd = ((XD[:, 17:18] > 0.5) & (XD[:, 18:19] < 0.5) & (XD[:, 19:20] < 0.5)).float()
             w = torch.cat([w[:, :2], w[:, 2:11] - 1e4 * (1 - hvd), w[:, 11:]], 1)
         elif NO_SAMPLES: w = torch.cat([w[:, :2], w[:, 2:11] - 1e4, w[:, 11:]], 1)
+        hfn = None
+        if hf0 is not None:
+            v0 = out.shape[1] - 3  # the v60h rows follow the v30 head
+            # both new logits are offsets from the history logit (like the median); only where the history is valid
+            w = torch.cat([w, out[:, 3:4] + out[:, v0:v0 + 2] - 1e4 * (1 - hv6)], 1)
+            # fast-history update from the current-frame candidates only (their own renormalized mixture weights), so the
+            # fast state never inherits the slow history's lag; beta = 0 where the history is invalid
+            we = w[:, 1:n_cur].softmax(1)
+            e_cur = sum(we[:, k:k + 1] * src[1 + k] for k in range(n_cur - 1))
+            beta = torch.sigmoid(out[:, v0 + 2:v0 + 3]) * hv6
+            hfn = beta * hf0 + (1 - beta) * e_cur
         if KPN_DBG is not None and 'bias' in KPN_DBG: w = w + KPN_DBG['bias'].to(w).view(1, -1, 1, 1)[:, :w.shape[1]]
+        if DS_HIST:
+            d0 = ds_e0(net.afk)
+            if DS_FULL:
+                # v43dsf: 19 fully independent specular logits. The median row mirrors the same shader gate,
+                # but starts from / learns with the specular history logit rather than the diffuse one.
+                sr = out[:, d0 + 1:d0 + 20]
+                if MED_CAND:
+                    if SH_MED:
+                        with torch.no_grad(): _gs = sh_med_gate(XD[:, 3:6], ex, pm) if pm is not None else 0.0
+                        sm = sr[:, 0:1] + SH_MED_MB + _gs + torch.relu(sr[:, 18:19])
+                    else:
+                        sm = sr[:, 0:1] + net.mb + torch.relu(sr[:, 18:19])
+                    sw = torch.cat([sr[:, :18], sm], 1)
+                else:
+                    sw = sr
+                if NO_SAMPLES == 'cold': sw = torch.cat([sw[:, :2], sw[:, 2:11] - 1e4 * (1 - hvd), sw[:, 11:]], 1)
+                elif NO_SAMPLES: sw = torch.cat([sw[:, :2], sw[:, 2:11] - 1e4, sw[:, 11:]], 1)
+                wd = w.softmax(1); ws = sw.softmax(1)
+            else:
+                # v42ds: shared v30 logits plus one diffuse/specular history offset.
+                delta = 2.0 * torch.tanh(out[:, d0 + 1:d0 + 2])
+                hm = torch.zeros_like(w); hm[:, 0:1] = 1.0
+                if MED_CAND: hm[:, -1:] = 1.0
+                wd = (w.softmax(1) if DS_SPEC_ONLY else (w + delta * hm).softmax(1))
+                ws = (w - delta * hm).softmax(1)
+            # Albedo supplies only a prior; the learned row can move the split away from it. A -3 bias makes
+            # the zero-initialized v30 warm start nearly function-preserving instead of inventing a large specular path.
+            ad = XD[:, 11:14].mean(1, keepdim=True); asp = XD[:, 14:17].mean(1, keepdim=True)
+            base = ((asp + 1e-3) / (ad + asp + 2e-3)).clamp(1e-4, 1.0 - 1e-4)
+            fs = torch.sigmoid(torch.log(base / (1 - base)) + out[:, d0:d0 + 1] + DS_SPLIT_BIAS)
+            src_d = []; src_s = []
+            for k, s in enumerate(src):
+                if k == 0:
+                    src_d.append(hd0); src_s.append(hs0)
+                elif MED_CAND and k == len(src) - 1:
+                    src_d.append(med5c(hd0)); src_s.append(med5c(hs0))
+                else:
+                    r = torch.expm1(s.clamp(max=16)).clamp(min=0)
+                    src_d.append(torch.log1p((1 - fs) * r)); src_s.append(torch.log1p(fs * r))
+            hd = sum(wd[:, k:k + 1] * s for k, s in enumerate(src_d))
+            hs = sum(ws[:, k:k + 1] * s for k, s in enumerate(src_s))
+            y = torch.log1p(torch.expm1(hd.clamp(max=16)).clamp(min=0) + torch.expm1(hs.clamp(max=16)).clamp(min=0))
+            if KPN_DBG is not None:
+                KPN_DBG['w'] = wd; KPN_DBG['ws'] = ws; KPN_DBG['src'] = src; KPN_DBG['fs'] = fs
+            return y, wd[:, 0:1], pen, hs, None
         w = w.softmax(1)
         if KPN_DBG is not None: KPN_DBG['w'] = w; KPN_DBG['src'] = src
         y = sum(w[:, k:k + 1] * s for k, s in enumerate(src))
         if KPN_DBG is not None and 'post' in KPN_DBG: y = KPN_DBG['post'](y)
-        return y, w[:, 0:1], pen
+        return y, w[:, 0:1], pen, w[:, 0:1], hfn  # fourth output is the specular state only in DS_HIST mode, fifth the v60 fast history
     global AA_PEN
+    ds_args = ((PREP_HD, PREP_HS) if DS_HIST else (None, None)) + (hf0,)
     if net.training and torch.is_grad_enabled():
         from torch.utils.checkpoint import checkpoint
-        y, a, pen = checkpoint(kpn, out, XD, *extra, use_reentrant=False)
+        y, a, pen, hs, hfn = checkpoint(kpn, out, XD, *ds_args, *extra, use_reentrant=False)
     else:
-        y, a, pen = kpn(out, XD, *extra)
+        y, a, pen, hs, hfn = kpn(out, XD, *ds_args, *extra)
     AA_PEN = pen if want_pen else None
-    return y, {'hist': y, 'guide': torch.cat([XD[:, 10:11] * 10.0, XD[:, 6:9]], 1), 'feat': torch.tanh(out[:, 4:4 + TFEAT]), 'toks': toks, 'tgeo': tg, 'alpha': a, 'pm': pm}, XD
+    ns = {'hist': y, 'guide': torch.cat([XD[:, 10:11] * 10.0, XD[:, 6:9]], 1), 'feat': torch.tanh(out[:, 4:4 + TFEAT]), 'toks': toks, 'tgeo': tg, 'alpha': a, 'pm': pm, 'vst': LAST_VST}
+    if DS_HIST: ns['hist_s'] = hs
+    if hfn is not None: ns['hist_f'] = hfn
+    return y, ns, XD
 
 
 def rf_count(cw):
@@ -1170,6 +1505,7 @@ def tfsr_for(sd):
     na = no - eb - 8
     if na == 25: set_aa(2, AA_SIG, AA_EDGE if AA_EDGE is not None else (0.4, 1.2, 0.01))
     elif na == 9: set_aa(1, None)
+    if 'v60h.weight' in sd: set_v60(True)
     return TNetSR(wide='convs.11.weight' in sd, afk='af.0.weight' in sd, rf='rfg' in sd, deep='dp.0.weight' in sd, est=no in (eb + 8, eb + 8 + 9, eb + 8 + 25), aa=na in (9, 25))
 
 

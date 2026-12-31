@@ -814,21 +814,100 @@ struct Placer {
         if (hasAuth) { p = { auth.x, auth.y, auth.z }; yaw = auth.yaw; pitch = auth.pitch; return true; }
         p = { (s->bmin.x + s->bmax.x) * 0.5f, (s->bmin.y + s->bmax.y) * 0.5f, (s->bmin.z + s->bmax.z) * 0.5f }; yaw = 0; pitch = 0; return false;
     }
+    // --dump-pan view score over a 16x9 ray grid spanning a 60-degree vertical, 16:9 frustum: fraction of neighbouring rays across a
+    // depth step (thin objects / silhouettes in front of walls), plus mirrorW x the fraction hitting planar PSR mirrors (triInfo bit 31).
+    // Negative when most rays miss or the view is a blank wall.
+    float ViewInterest(XMFLOAT3 q, float yaw, float pitch, float mirrorW) const {
+        XMFLOAT3 f = Fwd(yaw, pitch), rt = { cosf(yaw), 0, sinf(yaw) };
+        XMFLOAT3 up = { rt.y * f.z - rt.z * f.y, rt.z * f.x - rt.x * f.z, rt.x * f.y - rt.y * f.x };
+        const int GX = 16, GY = 9; float dep[GY][GX]; int hits = 0, mir = 0; XMFLOAT3 ns[GX * GY];
+        for (int j = 0; j < GY; ++j) for (int i = 0; i < GX; ++i) {
+            float sx = ((i + 0.5f) / GX * 2 - 1) * 1.026f, sy = ((j + 0.5f) / GY * 2 - 1) * 0.577f;
+            XMFLOAT3 d = { f.x + rt.x * sx + up.x * sy, f.y + rt.y * sx + up.y * sy, f.z + rt.z * sx + up.z * sy };
+            float l = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z); d = { d.x / l, d.y / l, d.z / l };
+            float t; uint32_t tri;
+            if (bvh->Ray(q, d, 1e4f, t, nullptr, &tri)) { dep[j][i] = t; ns[hits++] = bvh->tn[tri]; if (2 * tri < s->triInfo.size() && (s->triInfo[2 * tri] & 0x80000000u)) ++mir; }
+            else dep[j][i] = 1e4f;
+        }
+        if (hits < GX * GY * 0.7f) return -1;
+        int edges = 0, pairs = 0, dom = 0;
+        auto step = [](float a, float b) { return std::max(a, b) > 1.3f * std::min(a, b); };
+        for (int j = 0; j < GY; ++j) for (int i = 0; i < GX; ++i) {
+            if (i + 1 < GX) { edges += step(dep[j][i], dep[j][i + 1]); ++pairs; }
+            if (j + 1 < GY) { edges += step(dep[j][i], dep[j + 1][i]); ++pairs; }
+        }
+        for (int a = 0; a < hits; a += 3) { int c = 0; for (int b = 0; b < hits; ++b) c += ns[a].x * ns[b].x + ns[a].y * ns[b].y + ns[a].z * ns[b].z > 0.95f; dom = std::max(dom, c); }
+        const float ef = edges / (float)pairs, df = dom / (float)(GX * GY);
+        return ef < 0.02f ? -0.5f : ef + mirrorW * std::min(mir / (float)(GX * GY), 0.3f) - 0.5f * std::max(0.f, df - 0.4f);
+    }
     // moves p by delta unless the segment (plus a safety margin) is blocked
-    bool Move(XMFLOAT3& p, XMFLOAT3 dlt, float margin = 0.3f) const {
+    bool Move(XMFLOAT3& p, XMFLOAT3 dlt, float margin = 0.3f, float clear = 0.2f, float backFrac = 0.2f) const {
         float l = sqrtf(dlt.x * dlt.x + dlt.y * dlt.y + dlt.z * dlt.z); if (l < 1e-7f) return true;
         XMFLOAT3 d = { dlt.x / l, dlt.y / l, dlt.z / l }; float t;
         if (bvh->Ray(p, d, l + margin, t)) return false;
         XMFLOAT3 np = { p.x + dlt.x, p.y + dlt.y, p.z + dlt.z };
-        if (!Free(np, 0.2f)) return false;
+        if (!Free(np, clear, nullptr, backFrac)) return false;
         p = np; return true;
     }
 };
 
 // Collision-aware random camera paths for arbitrary scenes. Classes: 0 static, 1 slow, 2 medium, 3 fast, 4 mouse-look fast (30 FPS); orbit = look at a surface point while circling it.
 // slow: long, gentle walks / orbits (classes 1-2, targets re-drawn every 48 frames) for long-horizon temporal-stability training
-static std::vector<Pose> GenTrajScene(const Placer& pl, int seed, int seq, int frames, bool forceFast, int orbitMode, int& cls, bool& orbit, bool slow = false) {
+// pan > 0 (--dump-pan, class 5): interactive-control-like motion at 60 FPS - held-key strafes / vertical moves / dollies along the camera
+// axes at the walk speed pan (units/s, x0.5-1.4, sometimes x1.6-2.7 like Shift), near-instant starts and stops, short pauses with the
+// keys released, and mouse-like yaw / pitch pans; the start view is picked for silhouettes (thin objects in front of walls) and mirrors
+static float g_panMirrorW = -1.f;  // --dump-mirror: fixed mirror weight of the pan start-view score (default: 2 in 60% of the sequences, else 0)
+static std::vector<Pose> GenTrajScene(const Placer& pl, int seed, int seq, int frames, bool forceFast, int orbitMode, int& cls, bool& orbit, bool slow = false, float pan = 0) {
     SRng r((uint32_t)(seed * 7919 + seq * 104729 + 12345));
+    if (pan > 0) {
+        cls = 5; orbit = false;
+        float mirrorW = r.F() < 0.6f ? 2.0f : 0.0f;
+        if (g_panMirrorW >= 0) mirrorW = g_panMirrorW;
+        XMFLOAT3 p = {}; float yaw = 0, pitch = 0, best = -2;
+        for (int c = 0; c < 8; ++c) {
+            XMFLOAT3 q; float y, pt; if (!pl.Spot(r, q, y, pt) && c < 7) continue;
+            for (int k = 0; k < 12; ++k) {
+                float yy = k ? y + r.R(-3.1f, 3.1f) : y, pp = k ? r.R(-0.45f, 0.2f) : pt;
+                float sc = pl.ViewInterest(q, yy, pp, mirrorW) + r.R(0, 0.03f);
+                if (sc > best) { best = sc; p = q; yaw = yy; pitch = pp; }
+            }
+        }
+        std::vector<Pose> out; const float dt = 1.0f / 60.0f, k = r.R(0.5f, 1.0f);
+        XMFLOAT3 v = {}; float yr = 0, pr = 0, tv[3] = {}, tyr = 0, tpr = 0; int left = 0, blocked = 0, stuck = 0;
+        for (int fr = 0; fr < frames; ++fr) {
+            out.push_back({ p.x, p.y, p.z, yaw, pitch });
+            if (--left <= 0) {
+                tv[0] = tv[1] = tv[2] = 0; tyr = tpr = 0; left = 12 + r.I(29);
+                const float u = r.F();
+                if (fr > 0 && u < 0.15f) left = 4 + r.I(9);  // keys released
+                else {
+                    const XMFLOAT3 f = Fwd(yaw, pitch), rt = { cosf(yaw), 0, sinf(yaw) };
+                    const float sp = pan * (r.F() < 0.15f ? r.R(1.0f, 1.8f) : r.R(0.15f, 0.8f)), sg = r.F() < 0.5f ? -1.f : 1.f;
+                    const float a = r.F(); XMFLOAT3 d;
+                    if (a < 0.45f) d = rt;                                         // A / D
+                    else if (a < 0.65f) d = { 0, 1, 0 };                           // Q / E
+                    else if (a < 0.85f) d = f;                                     // W / S
+                    else { const float b = r.F() < 0.5f ? -1.f : 1.f; d = { rt.x + b * f.x, b * f.y, rt.z + b * f.z }; } // two keys
+                    const float dl = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+                    tv[0] = sg * sp * d.x / dl; tv[1] = sg * sp * d.y / dl; tv[2] = sg * sp * d.z / dl;
+                    if (r.F() < 0.4f) {  // mouse pan, alone in half of these segments
+                        tyr = r.R(0.2f, 1.0f) * (r.F() < 0.5f ? -1.f : 1.f); tpr = r.R(-0.2f, 0.2f);
+                        if (r.F() < 0.5f) tv[0] = tv[1] = tv[2] = 0;
+                    }
+                }
+            }
+            v.x += (tv[0] - v.x) * k; v.y += (tv[1] - v.y) * k; v.z += (tv[2] - v.z) * k; yr += (tyr - yr) * k; pr += (tpr - pr) * k;
+            const float clr = pl.hasAuth ? std::min(0.2f, pl.authClr) : 0.2f, bk = pl.hasAuth ? pl.authBack : 0.2f;
+            if (!pl.Move(p, { v.x * dt, v.y * dt, v.z * dt }, 0.15f, clr, bk)) {  // blocked: press the opposite key, or another one
+                v = {}; tv[0] = -tv[0]; tv[1] = -tv[1]; tv[2] = -tv[2];
+                if (++blocked, ++stuck >= 2) { left = 0; stuck = 0; }
+            } else stuck = 0;
+            yaw += yr * dt; pitch = std::clamp(pitch + pr * dt, -0.8f, 0.6f);
+            if (pitch <= -0.8f || pitch >= 0.6f) tpr = -tpr;
+        }
+        printf("  pan: speed %.2f, view score %.3f (mirror w %.0f), blocked %d / %d frames\n", pan, best, mirrorW, blocked, frames);
+        return out;
+    }
     float u = r.F(); cls = u < 0.2f ? 0 : u < 0.45f ? 1 : u < 0.8f ? 2 : 3;
     if (forceFast || r.F() < 0.15f) cls = 4;
     if (slow) cls = r.F() < 0.6f ? 1 : 2;

@@ -196,6 +196,25 @@ float3 HistGate(float3 hist, int2 g, uint W, int2 dmx, out float gout, int2 s, i
     return lerp(hist, mcol, gg);
 }
 
+// A display-res log-radiance plane at the reprojected position (q0 = floor(pp - 0.5), fr = its fraction, a / b = the clamped bilinear
+// taps): bilinear, or with cr the 16-tap Catmull-Rom clamped to the 4 bilinear taps (same arithmetic as the history in DnPrep)
+float3 HistResample(uint off, float2 q0, float2 fr, int2 a, int2 b, int2 dmax, uint W, bool cr)
+{
+    const float3 h00 = gPool[off + a.y * W + a.x].rgb, h10 = gPool[off + a.y * W + b.x].rgb;
+    const float3 h01 = gPool[off + b.y * W + a.x].rgb, h11 = gPool[off + b.y * W + b.x].rgb;
+    if (!cr) return lerp(lerp(h00, h10, fr.x), lerp(h01, h11, fr.x), fr.y);
+    float wx[4] = { fr.x * (-0.5 + fr.x * (1.0 - 0.5 * fr.x)), 1.0 + fr.x * fr.x * (-2.5 + 1.5 * fr.x), fr.x * (0.5 + fr.x * (2.0 - 1.5 * fr.x)), fr.x * fr.x * (-0.5 + 0.5 * fr.x) };
+    float wy[4] = { fr.y * (-0.5 + fr.y * (1.0 - 0.5 * fr.y)), 1.0 + fr.y * fr.y * (-2.5 + 1.5 * fr.y), fr.y * (0.5 + fr.y * (2.0 - 1.5 * fr.y)), fr.y * fr.y * (-0.5 + 0.5 * fr.y) };
+    float3 hc = 0;
+    [unroll] for (int j = 0; j < 4; ++j)
+    {
+        uint ry = (uint)clamp((int)q0.y + j - 1, 0, dmax.y) * W; float3 row = 0;
+        [unroll] for (int i = 0; i < 4; ++i) row += wx[i] * gPool[off + ry + (uint)clamp((int)q0.x + i - 1, 0, dmax.x)].rgb;
+        hc += wy[j] * row;
+    }
+    return clamp(hc, min(min(h00, h10), min(h01, h11)), max(max(h00, h10), max(h01, h11)));
+}
+
 [numthreads(8, 8, 1)]
 void DnPrep(uint3 tid : SV_DispatchThreadID)
 {
@@ -203,6 +222,7 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
     const bool rmode = (pc.p27 & 256) != 0;
     const uint oW = rmode ? pc.renderW : pc.dispW, oH = rmode ? pc.renderH : pc.dispH;
     if (tid.x >= oW || tid.y >= oH) return;
+    const float DSC = pc.wOff != 0 ? asfloat(pc.wOff) : 20.0;  // --dscale: relative depth difference scale of the disocclusion test
     const float2 dsz = float2(pc.dispW, pc.dispH), rsz = float2(pc.renderW, pc.renderH);
     const int2 dmax = int2(pc.dispW - 1, pc.dispH - 1);
     float2 t, o; int2 s;
@@ -222,6 +242,18 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
     float depth = gDepth.Load(int3(s, 0)).x;
     float2 mv = gMotion.Load(int3(s, 0)).xy;
     float ez = gExpZ.Load(int3(s, 0)).x;
+    // --dslope (p12 as float): the previous depth is read at the nearest guide pixel, up to ~1 render px from the exact reprojected
+    // point, so on a slanted surface |z_prev - ez| / ez reaches one pixel's depth step with no disocclusion. Subtract that slack, measured
+    // as the SMALLER one-sided depth step per axis: equal on both sides of a plane, ~0 on the flat side of a silhouette, so a real depth
+    // step (thin plate in front of a wall) is still caught while a tight --dscale no longer rejects grazing walls / floors.
+    float dtol = 0.0;
+    if (pc.inW != 0)
+    {
+        const int2 rmx = int2(pc.renderW - 1, pc.renderH - 1);
+        const float zl = gDepth.Load(int3(clamp(s + int2(-1, 0), int2(0, 0), rmx), 0)).x, zr = gDepth.Load(int3(clamp(s + int2(1, 0), int2(0, 0), rmx), 0)).x;
+        const float zu = gDepth.Load(int3(clamp(s + int2(0, -1), int2(0, 0), rmx), 0)).x, zd = gDepth.Load(int3(clamp(s + int2(0, 1), int2(0, 0), rmx), 0)).x;
+        dtol = asfloat(pc.inW) * max(min(abs(depth - zl), abs(depth - zr)), min(abs(depth - zu), abs(depth - zd))) / max(depth, 0.05);
+    }
     // radius-2 border ring (16 taps) of a 5x5 window, and radius-3 border ring (24 taps) of a 7x7 window.
     const int2 RING[16] = { int2(-2,-2),int2(-1,-2),int2(0,-2),int2(1,-2),int2(2,-2),
                             int2(2,-1),int2(2,0),int2(2,1),int2(2,2),
@@ -286,9 +318,14 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
         }
         hist = clamp(hc, min(min(h00, h10), min(h01, h11)), max(max(h00, h10), max(h01, h11)));
     }
+    // v60 (p26 bit23): the fast history (display res, right after the history plane) follows the same motion and the same resampling,
+    // and nothing else: no same-surface tap rebuild, fill or speck filter (train/denoiser.py prep hfr)
+    const bool v60 = (pc.p26 & 8388608u) != 0;
+    float3 hfr = 0;
+    if (v60) hfr = HistResample(pc.offHist + pc.dispH * W, q0, fr, a, b, dmax, W, pc.p26 != 0);
     int2 g = clamp(int2(floor(pp)), int2(0, 0), dmax);
     float4 gv = gPool[pc.offGuide + g.y * W + g.x];
-    float dmis = saturate(abs(gv.x - ez) / max(ez, 0.05) * 20.0);
+    float dmis = saturate(max(abs(gv.x - ez) / max(ez, 0.05) - dtol, 0.0) * DSC);
     float nmis = saturate((1.0 - dot(gv.yzw, nr.xyz)) * 4.0);
     // fix B (p27 bit0): test depth/normal on all 4 bilinear taps and rebuild history from the same-surface taps only
     const int2 tp[4] = { int2(a.x, a.y), int2(b.x, a.y), int2(a.x, b.y), int2(b.x, b.y) };
@@ -302,7 +339,7 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
         [unroll] for (int k = 0; k < 4; ++k)
         {
             float4 gk = gPool[pc.offGuide + tp[k].y * W + tp[k].x];
-            float dm = saturate(abs(gk.x - ez) / max(ez, 0.05) * 20.0), nm = saturate((1.0 - dot(gk.yzw, nr.xyz)) * 4.0);
+            float dm = saturate(max(abs(gk.x - ez) / max(ez, 0.05) - dtol, 0.0) * DSC), nm = saturate((1.0 - dot(gk.yzw, nr.xyz)) * 4.0);
             tv[k] = tw[k] * (1 - dm) * (1 - nm);
             den += tv[k]; num += tv[k] * hs[k]; ds += tv[k] * dm; ns += tv[k] * nm; dx = max(dx, dm); nx = max(nx, nm);
         }
@@ -322,7 +359,7 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
         {
             const int2 hp = clamp(g + int2(jx2, jy2), int2(0, 0), dmax);
             const float4 gk = gPool[pc.offGuide + hp.y * W + hp.x];
-            const float dm = saturate(abs(gk.x - ez) / max(ez, 0.05) * 20.0), nm = saturate((1.0 - dot(gk.yzw, nr.xyz)) * 4.0);
+            const float dm = saturate(max(abs(gk.x - ez) / max(ez, 0.05) - dtol, 0.0) * DSC), nm = saturate((1.0 - dot(gk.yzw, nr.xyz)) * 4.0);
             const float2 dd = float2(hp) + 0.5 - pp;
             const float cst = dot(dd, dd) + 4.0 * (dm + nm);
             if (dm < 0.5 && nm < 0.5 && cst < best) { best = cst; gF = hp; bd = dm; bn = nm; }
@@ -451,6 +488,15 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
     }
     if (pc.reset != 0) { hist = cur; inb = 0; dmis = 1; nmis = 1; fA = 0; fB = 0; }
     if ((pc.p26 & 256) != 0) { fA = 0; fB = 0; }  // --abl 1 diagnostic: no recurrent features
+    // v60 change features, zero where the history is not from this surface: the lag of the slow history behind the fast one, and how
+    // far the current sample sits from the fast history (persistent = real change, alternating = noise)
+    float4 chg = 0;
+    if (v60)
+    {
+        if (pc.reset != 0) hfr = cur;
+        const float vm = inb * (1.0 - dmis) * (1.0 - nmis);
+        chg = float4((hfr - hist) * vm, dot(cur - hfr, float3(0.299, 0.587, 0.114)) * vm);
+    }
 
     float mvm = saturate(length(mv * dsz / rsz) / 8.0);
     if (pc.bOff != 0) mvm = max(mvm, asfloat(pc.bOff));
@@ -462,6 +508,8 @@ void DnPrep(uint3 tid : SV_DispatchThreadID)
     gPool[base + 4 * P] = float4(spc.b, inb, dmis, nmis);
     gPool[base + 5 * P] = float4(o.x * 2.0, o.y * 2.0, mvm, rsz.x / dsz.x);
     if (pc.p26 != 0) { gPool[base + 6 * P] = fA; gPool[base + 7 * P] = fB; }
+    // v60: plane 8 = change features (network input); display res also keeps the reprojected fast history in plane 9 for DnFinalSR10
+    if (v60) { gPool[base + 8 * P] = chg; if (!rmode) gPool[base + 9 * P] = float4(hfr, 0); }
     // history-anomaly persistence (.w of the history buffer) carried along the motion (nearest tap, identity for a static camera),
     // so DnFinalSR10 compares this frame's deviation with the previous deviation of the SAME surface point, not of whatever was
     // at this screen position before a camera move. Separate buffer: DnFinalSR10 overwrites the history in place.
@@ -782,6 +830,33 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
                      n5.z, n5.w, n6.x, n6.y, n6.z, n8.z, n8.w, n0.w + MED_MB + PERS_G * clamp(pmv / PERS_S, 0.0, 4.0) * (1.0 - sup) * isoGate * extGate + max(n15.y, 0.0) };  // v26: + isolation veto on structure corners
     const bool hvd = x4.y > 0.5 && x4.z < 0.5 && x4.w < 0.5;  // inb, !dmis, !nmis: 3x3 cold pixels take no raw samples (--cold-no-samples)
     if (!hvd) [unroll] for (int k = 2; k < 11; ++k) cl[k] -= 1e4;
+    // v60 (p26 bit23, train/denoiser.py --v60): two more history candidates, both logits offsets from the history logit and only where the
+    // history is valid: the fast history (X plane 9, reprojected by DnPrep) and the slow history with its low-frequency lag replaced
+    // by the fast one (5x5 box over the valid neighbours, zero padding). The network's own logits of the current-frame candidates
+    // (after the cold mask, before any runtime experiment below) also drive the fast-history update.
+    const bool v60 = (pc.p26 & 8388608u) != 0;
+    float clE[17]; [unroll] for (int k = 0; k < 17; ++k) clE[k] = cl[k + 1];
+    float clF = -1e30, clR = -1e30, betaF = 0;
+    float3 hf0 = 0, rectH = 0;
+    if (v60)
+    {
+        const float4 n16 = gPool[pc.offOut + 16 * P + i];
+        hf0 = gPool[pc.offX + 9 * P + i].xyz;
+        float3 sd = 0; float sv = 0;
+        [unroll] for (int ry = -2; ry <= 2; ++ry) [unroll] for (int rx = -2; rx <= 2; ++rx)
+        {
+            const int2 q = int2(tid.xy) + int2(rx, ry);
+            if (any(q < 0) || q.x >= (int)W || q.y >= (int)H) continue;
+            const uint j = (uint)q.y * W + (uint)q.x;
+            const float4 xn = gPool[pc.offX + 4 * P + j];
+            if (!(xn.y > 0.5 && xn.z < 0.5 && xn.w < 0.5)) continue;
+            sd += gPool[pc.offX + 9 * P + j].xyz - hv[(ry + 2) * 5 + rx + 2]; sv += 1.0;
+        }
+        rectH = hist + sd / max(sv, 1.0);
+        clF = n0.w + n15.z - (hvd ? 0.0 : 1e4);
+        clR = n0.w + n15.w - (hvd ? 0.0 : 1e4);
+        betaF = hvd ? 1.0 / (1.0 + exp(-n16.x)) : 0.0;
+    }
     // --dhist (p26 bit20): on a disoccluded pixel the reprojected history (and its 5x5 median) belongs to the occluder that just moved
     // away, yet v30 still gives it ~75-90% of the weight, so every revealed strip starts with the occluder's colour and the history
     // carries it on as a translucent trail behind moving silhouettes. Take the history candidates away there (fresh start, as DLSS does).
@@ -906,6 +981,7 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
         if (dp & 64) { cl[14] -= 1e4; cl[15] -= 1e4; }
     }
     float M = cl[0]; [unroll] for (int k = 1; k < 19; ++k) M = max(M, cl[k]);
+    if (v60) M = max(M, max(clF, clR));
     float3 y = 0; float ws = 0;
     const float3 estIrr = max(float3(n7.w, n8.x, n8.y), 0);
     // v18 A (p26 bit5 = median, bit6 = trim-mean): the 9 raw candidates come from a robust 3x3 statistic of the sample
@@ -923,6 +999,14 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
                        log(1.0 + lev[0]), log(1.0 + lev[1]), log(1.0 + lev[2]), log(1.0 + lev[3]), log(1.0 + lev[4]),
                        n7.xyz, log(1.0 + albK * max(exp(min(estIrr, 12.0)) - 1.0, 0)),
                        medH };  // v20 candidate 18: median of the history field
+    if (v60)
+    {   // fast-history update from the current-frame candidates only (their own renormalized mixture weights), so the fast state never
+        // inherits the slow history's lag; beta = 0 where the history is invalid
+        float me = clE[0]; [unroll] for (int k = 1; k < 17; ++k) me = max(me, clE[k]);
+        float3 ec = 0; float es = 0;
+        [unroll] for (int k = 0; k < 17; ++k) { const float we = exp(clE[k] - me); ec += we * src[k + 1]; es += we; }
+        gPool[pc.offHist + P + i] = float4(betaF * hf0 + (1.0 - betaF) * (ec / es), 0);
+    }
     // v18 A2 (p26 bit7): the current-frame candidate also comes from the robust 3x3 statistic (+ the learned residual)
     if ((pc.p26 & 128) != 0 && rob) src[1] = log(1.0 + Sr10RobVal(s, rob)) + n0.xyz;
     if (p0syn) src[1] = clamp(src[1], mB - P0K, mB + P0K);
@@ -942,8 +1026,10 @@ void DnFinalSR10(uint3 tid : SV_DispatchThreadID)
     float wk[19]; ws = 0;
     [unroll] for (int k = 0; k < 19; ++k) { wk[k] = exp(cl[k] - M); ws += wk[k]; }
     [unroll] for (int k = 0; k < 19; ++k) y += wk[k] * src[k];
+    float wF = 0, wR = 0;
+    if (v60) { wF = exp(clF - M); wR = exp(clR - M); y += wF * hf0 + wR * rectH; ws += wF + wR; }
     y /= ws;
-    ws = 0; [unroll] for (int k = 0; k < 19; ++k) ws += exp(cl[k] - M);  // debug views below report the network's own shares
+    ws = wF + wR; [unroll] for (int k = 0; k < 19; ++k) ws += exp(cl[k] - M);  // debug views below report the network's own shares
     const float pw18 = exp(cl[18] - M) / ws;  // v20: share of the median-of-history candidate at this pixel (--dbg 6)
 
     gPool[pc.offHist + i] = float4(y, pmv);  // v22: .w = persistence of the history anomaly
