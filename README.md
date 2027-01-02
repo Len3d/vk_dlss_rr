@@ -65,6 +65,81 @@ startup loads the named v60a file, while `--denoiser tfsr` and `--denoiser tfsr6
 select the generic and named copies respectively. All three paths are expected to
 produce identical output.
 
+### Transformer-SR v60a architecture
+
+```mermaid
+flowchart TB
+    GB["<b>External G-buffer</b><br/>colour, diffuse / specular albedo<br/>normals + roughness, depth, previous depth<br/>motion vectors, jitter, reset"]
+    PREV["<b>Previous DnPrep state</b><br/>slow H + fast HF + guide + fA / fB"]
+    PTOK["<b>Previous Transformer state</b><br/>block-input tokens + token geometry"]
+    PREP["<b>DnPrep</b><br/>shared motion reprojection<br/>slow-history depth / normal validation"]
+    XR["<b>Render tensor XR</b><br/>24 base + 8 recurrent + 4 change = 36 channels"]
+    XD["<b>Display tensor XD</b><br/>36 head-input channels<br/>+ separate fast-HF candidate plane"]
+    CHG["<b>4 internal change channels</b><br/>valid-masked HF - H (RGB)<br/>valid-masked luma(current - HF)"]
+
+    GB --> PREP
+    PREV --> PREP
+    PREP --> XR
+    PREP --> XD
+    PREP --> CHG
+    CHG --> XR
+    CHG --> XD
+
+    subgraph BACKBONE["<b>Learned dual-resolution backbone</b>"]
+        direction LR
+        ENC["<b>Render-resolution<br/>convolutional encoder</b>"]
+        TOK["<b>1/4-resolution tokens<br/>1/8-resolution global context</b><br/>relative to render resolution"]
+        TF["<b>4 temporal windowed Transformer blocks</b><br/>64 channels, 4 heads, 8x8 windows<br/>shifts 0 / 4 / 2 / 6<br/>spatial + 3x3 previous-token attention<br/>depth / normal gating"]
+        DEC["<b>Convolutional decoder</b><br/>jitter-aware resampling"]
+        HEAD["<b>Display-resolution head</b><br/>65 channels<br/>padded to 17 planes"]
+        ENC --> TOK --> TF --> DEC --> HEAD
+    end
+
+    XR --> ENC
+    XD --> HEAD
+    PTOK -. previous tokens + geometry .-> TF
+    XR -. token motion + geometry .-> TF
+
+    AF["<b>Learned affinity branch</b><br/>five 5x5 a-trous levels"]
+    K5["<b>5x5 render-to-display resampling</b><br/>learned logits + edge-directed Gaussian prior"]
+    XR --> AF
+    DEC --> AF
+    HEAD --> K5
+
+    subgraph CANDIDATES["<b>21 candidate values per display pixel</b>"]
+        direction TB
+        CUR["<b>17 current-frame candidates</b><br/>current + residual (1), raw samples (9)<br/>affinity levels (5), estimates (2)<br/>raw samples masked without valid history"]
+        H19["<b>2 v30 history candidates</b><br/>slow H (1), history median (1)<br/>median logit uses persistence, reproduction<br/>structure-witness and extrema gates"]
+        H60["<b>2 v60a history candidates</b><br/>fast HF (1)<br/>rectified H + box5((HF - H) * valid) / box5(valid) (1)<br/>history-logit offsets; history-valid mask"]
+    end
+
+    AF --> CUR
+    K5 -- affinity levels + irradiance albedo --> CUR
+    HEAD -- residual + two estimates --> CUR
+    PREP --> H19
+    PREP --> H60
+
+    MIX["<b>Per-pixel softmax mixture</b><br/>masked / gated logits, 21 candidates"]
+    CUR --> MIX
+    H19 --> MIX
+    H60 --> MIX
+    HEAD --> MIX
+
+    OUT["<b>Denoised output</b><br/>next slow history H"]
+    FAST["<b>Fast-history update</b><br/>renormalized 17 current-frame candidates<br/>learned beta; beta = 0 if history invalid"]
+    NEXT["<b>Next recurrent state</b><br/>H + HF + guide + fA / fB<br/>tokens + token geometry + persistence"]
+
+    MIX --> OUT
+    CUR --> FAST
+    HEAD -- learned beta --> FAST
+    OUT --> NEXT
+    FAST --> NEXT
+    HEAD -. 8 recurrent features .-> NEXT
+    TF -. block-input tokens .-> NEXT
+    NEXT -. next frame .-> PREV
+    NEXT -. next frame .-> PTOK
+```
+
 v60a extends the v30/m5 network rather than replacing its foundation:
 
 - a second, short-memory history is reprojected with the same motion vectors as
